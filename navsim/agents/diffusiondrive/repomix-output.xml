@@ -1,0 +1,2969 @@
+This file is a merged representation of the entire codebase, combined into a single document by Repomix.
+
+<file_summary>
+This section contains a summary of this file.
+
+<purpose>
+This file contains a packed representation of the entire repository's contents.
+It is designed to be easily consumable by AI systems for analysis, code review,
+or other automated processes.
+</purpose>
+
+<file_format>
+The content is organized as follows:
+1. This summary section
+2. Repository information
+3. Directory structure
+4. Repository files (if enabled)
+5. Multiple file entries, each consisting of:
+  - File path as an attribute
+  - Full contents of the file
+</file_format>
+
+<usage_guidelines>
+- This file should be treated as read-only. Any changes should be made to the
+  original repository files, not this packed version.
+- When processing this file, use the file path to distinguish
+  between different files in the repository.
+- Be aware that this file may contain sensitive information. Handle it with
+  the same level of security as you would the original repository.
+</usage_guidelines>
+
+<notes>
+- Some files may have been excluded based on .gitignore rules and Repomix's configuration
+- Binary files are not included in this packed representation. Please refer to the Repository Structure section for a complete list of file paths, including binary files
+- Files matching patterns in .gitignore are excluded
+- Files matching default ignore patterns are excluded
+- Files are sorted by Git change count (files with more changes are at the bottom)
+</notes>
+
+</file_summary>
+
+<directory_structure>
+modules/
+  blocks.py
+  conditional_unet1d.py
+  multimodal_loss.py
+  scheduler.py
+transfuser_agent.py
+transfuser_backbone.py
+transfuser_callback.py
+transfuser_config.py
+transfuser_features.py
+transfuser_loss.py
+transfuser_model_v2.py
+</directory_structure>
+
+<files>
+This section contains the contents of the repository's files.
+
+<file path="modules/blocks.py">
+from typing import List, Optional, Tuple
+import math
+import numpy as np
+import torch
+import torch.nn as nn
+from torch.cuda.amp.autocast_mode import autocast
+
+def linear_relu_ln(embed_dims, in_loops, out_loops, input_dims=None):
+    if input_dims is None:
+        input_dims = embed_dims
+    layers = []
+    for _ in range(out_loops):
+        for _ in range(in_loops):
+            layers.append(nn.Linear(input_dims, embed_dims))
+            layers.append(nn.ReLU(inplace=True))
+            input_dims = embed_dims
+        layers.append(nn.LayerNorm(embed_dims))
+    return layers
+
+def gen_sineembed_for_position(pos_tensor, hidden_dim=256):
+    """Mostly copy-paste from https://github.com/IDEA-opensource/DAB-DETR/
+    """
+    half_hidden_dim = hidden_dim // 2
+    scale = 2 * math.pi
+    dim_t = torch.arange(half_hidden_dim, dtype=torch.float32, device=pos_tensor.device)
+    dim_t = 10000 ** (2 * (dim_t // 2) / half_hidden_dim)
+    x_embed = pos_tensor[..., 0] * scale
+    y_embed = pos_tensor[..., 1] * scale
+    pos_x = x_embed[..., None] / dim_t
+    pos_y = y_embed[..., None] / dim_t
+    pos_x = torch.stack((pos_x[..., 0::2].sin(), pos_x[..., 1::2].cos()), dim=-1).flatten(-2)
+    pos_y = torch.stack((pos_y[..., 0::2].sin(), pos_y[..., 1::2].cos()), dim=-1).flatten(-2)
+    pos = torch.cat((pos_y, pos_x), dim=-1)
+    return pos
+
+def bias_init_with_prob(prior_prob):
+    """initialize conv/fc bias value according to giving probablity."""
+    bias_init = float(-np.log((1 - prior_prob) / prior_prob))
+    return bias_init
+
+
+class GridSampleCrossBEVAttention(nn.Module):
+    def __init__(self, embed_dims, num_heads, num_levels=1, in_bev_dims=64, num_points=8, config=None):
+        super(GridSampleCrossBEVAttention, self).__init__()
+        self.embed_dims = embed_dims
+        self.num_heads = num_heads
+        self.num_levels = num_levels
+        self.num_points = num_points
+        self.config = config
+        self.attention_weights = nn.Linear(embed_dims,num_points)
+        self.output_proj = nn.Linear(embed_dims, embed_dims)
+        self.dropout = nn.Dropout(0.1)
+
+
+        self.value_proj = nn.Sequential(
+            nn.Conv2d(in_bev_dims, 256, kernel_size=(3, 3), stride=(1, 1), padding=1,bias=True),
+            nn.ReLU(inplace=True),
+        )
+
+        self.init_weight()
+
+    def init_weight(self):
+
+        nn.init.constant_(self.attention_weights.weight, 0)
+        nn.init.constant_(self.attention_weights.bias, 0)
+
+        nn.init.xavier_uniform_(self.output_proj.weight)
+        nn.init.constant_(self.output_proj.bias, 0)
+
+
+    def forward(self, queries, traj_points, bev_feature, spatial_shape):
+        """
+        Args:
+            queries: input features with shape of (bs, num_queries, embed_dims)
+            traj_points: trajectory points with shape of (bs, num_queries, num_points, 2)
+            bev_feature: bev features with shape of (bs, embed_dims, height, width)
+            spatial_shapes: (height, width)
+
+        """
+
+        bs, num_queries, num_points, _ = traj_points.shape
+        
+        # Normalize trajectory points to [-1, 1] range for grid_sample
+        normalized_trajectory = traj_points.clone()
+        normalized_trajectory[..., 0] = normalized_trajectory[..., 0] / self.config.lidar_max_y
+        normalized_trajectory[..., 1] = normalized_trajectory[..., 1] / self.config.lidar_max_x
+
+        normalized_trajectory = normalized_trajectory[..., [1, 0]]  # Swap x and y
+        
+        attention_weights = self.attention_weights(queries)
+        attention_weights = attention_weights.view(bs, num_queries, num_points).softmax(-1)
+
+        value = self.value_proj(bev_feature)
+        grid = normalized_trajectory.view(bs, num_queries, num_points, 2)
+        # Sample features
+        sampled_features = torch.nn.functional.grid_sample(
+            value, 
+            grid, 
+            mode='bilinear', 
+            padding_mode='zeros', 
+            align_corners=False
+        ) # bs, C, num_queries, num_points
+
+        attention_weights = attention_weights.unsqueeze(1)
+        out = (attention_weights * sampled_features).sum(dim=-1)
+        out = out.permute(0, 2, 1).contiguous()  # bs, num_queries, C
+        out = self.output_proj(out)
+
+        return self.dropout(out) + queries
+</file>
+
+<file path="modules/conditional_unet1d.py">
+from typing import Union
+import logging
+import torch
+import torch.nn as nn
+import einops
+from einops.layers.torch import Rearrange
+import math
+
+class Conv1dBlock(nn.Module):
+    '''
+        Conv1d --> GroupNorm --> Mish
+    '''
+
+    def __init__(self, inp_channels, out_channels, kernel_size, n_groups=8):
+        super().__init__()
+
+        self.block = nn.Sequential(
+            nn.Conv1d(inp_channels, out_channels, kernel_size, padding=kernel_size // 2),
+            # Rearrange('batch channels horizon -> batch channels 1 horizon'),
+            nn.GroupNorm(n_groups, out_channels),
+            # Rearrange('batch channels 1 horizon -> batch channels horizon'),
+            nn.Mish(),
+        )
+
+    def forward(self, x):
+        return self.block(x)
+
+class Downsample1d(nn.Module):
+    def __init__(self, dim):
+        super().__init__()
+        self.conv = nn.Conv1d(dim, dim, 3, 2, 1)
+
+    def forward(self, x):
+        return self.conv(x)
+
+class Upsample1d(nn.Module):
+    def __init__(self, dim):
+        super().__init__()
+        self.conv = nn.ConvTranspose1d(dim, dim, 4, 2, 1)
+
+    def forward(self, x):
+        return self.conv(x)
+
+class SinusoidalPosEmb(nn.Module):
+    def __init__(self, dim):
+        super().__init__()
+        self.dim = dim
+
+    def forward(self, x):
+        device = x.device
+        half_dim = self.dim // 2
+        emb = math.log(10000) / (half_dim - 1)
+        emb = torch.exp(torch.arange(half_dim, device=device) * -emb)
+        emb = x[:, None] * emb[None, :]
+        emb = torch.cat((emb.sin(), emb.cos()), dim=-1)
+        return emb
+
+class ConditionalResidualBlock1D(nn.Module):
+    def __init__(self, 
+            in_channels, 
+            out_channels, 
+            cond_dim,
+            kernel_size=3,
+            n_groups=8,
+            cond_predict_scale=False):
+        super().__init__()
+
+        self.blocks = nn.ModuleList([
+            Conv1dBlock(in_channels, out_channels, kernel_size, n_groups=n_groups),
+            Conv1dBlock(out_channels, out_channels, kernel_size, n_groups=n_groups),
+        ])
+
+        # FiLM modulation https://arxiv.org/abs/1709.07871
+        # predicts per-channel scale and bias
+        cond_channels = out_channels
+        if cond_predict_scale:
+            cond_channels = out_channels * 2
+        self.cond_predict_scale = cond_predict_scale
+        self.out_channels = out_channels
+        self.cond_encoder = nn.Sequential(
+            nn.Mish(),
+            nn.Linear(cond_dim, cond_channels),
+            Rearrange('batch t -> batch t 1'),
+        )
+
+        # make sure dimensions compatible
+        self.residual_conv = nn.Conv1d(in_channels, out_channels, 1) \
+            if in_channels != out_channels else nn.Identity()
+
+    def forward(self, x, cond):
+        '''
+            x : [ batch_size x in_channels x horizon ]
+            cond : [ batch_size x cond_dim]
+
+            returns:
+            out : [ batch_size x out_channels x horizon ]
+        '''
+        out = self.blocks[0](x)
+        embed = self.cond_encoder(cond)
+        if self.cond_predict_scale:
+            embed = embed.reshape(
+                embed.shape[0], 2, self.out_channels, 1)
+            scale = embed[:,0,...]
+            bias = embed[:,1,...]
+            out = scale * out + bias
+        else:
+            out = out + embed
+        out = self.blocks[1](out)
+        out = out + self.residual_conv(x)
+        return out
+
+
+class ConditionalUnet1D(nn.Module):
+    def __init__(self, 
+        input_dim,
+        local_cond_dim=None,
+        global_cond_dim=None,
+        diffusion_step_embed_dim=256,
+        down_dims=[256,512,1024],
+        kernel_size=3,
+        n_groups=8,
+        cond_predict_scale=False
+        ):
+        super().__init__()
+        all_dims = [input_dim] + list(down_dims)
+        start_dim = down_dims[0]
+
+        dsed = diffusion_step_embed_dim
+        diffusion_step_encoder = nn.Sequential(
+            SinusoidalPosEmb(dsed),
+            nn.Linear(dsed, dsed * 4),
+            nn.Mish(),
+            nn.Linear(dsed * 4, dsed),
+        )
+        cond_dim = dsed
+        if global_cond_dim is not None:
+            cond_dim += global_cond_dim
+
+        in_out = list(zip(all_dims[:-1], all_dims[1:]))
+
+        local_cond_encoder = None
+        if local_cond_dim is not None:
+            _, dim_out = in_out[0]
+            dim_in = local_cond_dim
+            local_cond_encoder = nn.ModuleList([
+                # down encoder
+                ConditionalResidualBlock1D(
+                    dim_in, dim_out, cond_dim=cond_dim, 
+                    kernel_size=kernel_size, n_groups=n_groups,
+                    cond_predict_scale=cond_predict_scale),
+                # up encoder
+                ConditionalResidualBlock1D(
+                    dim_in, dim_out, cond_dim=cond_dim, 
+                    kernel_size=kernel_size, n_groups=n_groups,
+                    cond_predict_scale=cond_predict_scale)
+            ])
+
+        mid_dim = all_dims[-1]
+        self.mid_modules = nn.ModuleList([
+            ConditionalResidualBlock1D(
+                mid_dim, mid_dim, cond_dim=cond_dim,
+                kernel_size=kernel_size, n_groups=n_groups,
+                cond_predict_scale=cond_predict_scale
+            ),
+            ConditionalResidualBlock1D(
+                mid_dim, mid_dim, cond_dim=cond_dim,
+                kernel_size=kernel_size, n_groups=n_groups,
+                cond_predict_scale=cond_predict_scale
+            ),
+        ])
+
+        down_modules = nn.ModuleList([])
+        for ind, (dim_in, dim_out) in enumerate(in_out):
+            is_last = ind >= (len(in_out) - 1)
+            down_modules.append(nn.ModuleList([
+                ConditionalResidualBlock1D(
+                    dim_in, dim_out, cond_dim=cond_dim, 
+                    kernel_size=kernel_size, n_groups=n_groups,
+                    cond_predict_scale=cond_predict_scale),
+                ConditionalResidualBlock1D(
+                    dim_out, dim_out, cond_dim=cond_dim, 
+                    kernel_size=kernel_size, n_groups=n_groups,
+                    cond_predict_scale=cond_predict_scale),
+                Downsample1d(dim_out) if not is_last else nn.Identity()
+            ]))
+
+        up_modules = nn.ModuleList([])
+        for ind, (dim_in, dim_out) in enumerate(reversed(in_out[1:])):
+            is_last = ind >= (len(in_out) - 1)
+            up_modules.append(nn.ModuleList([
+                ConditionalResidualBlock1D(
+                    dim_out*2, dim_in, cond_dim=cond_dim,
+                    kernel_size=kernel_size, n_groups=n_groups,
+                    cond_predict_scale=cond_predict_scale),
+                ConditionalResidualBlock1D(
+                    dim_in, dim_in, cond_dim=cond_dim,
+                    kernel_size=kernel_size, n_groups=n_groups,
+                    cond_predict_scale=cond_predict_scale),
+                Upsample1d(dim_in) if not is_last else nn.Identity()
+            ]))
+        
+        final_conv = nn.Sequential(
+            Conv1dBlock(start_dim, start_dim, kernel_size=kernel_size),
+            nn.Conv1d(start_dim, input_dim, 1),
+        )
+
+        self.diffusion_step_encoder = diffusion_step_encoder
+        self.local_cond_encoder = local_cond_encoder
+        self.up_modules = up_modules
+        self.down_modules = down_modules
+        self.final_conv = final_conv
+
+    def forward(self, 
+            sample: torch.Tensor, 
+            timestep: Union[torch.Tensor, float, int], 
+            local_cond=None, global_cond=None, **kwargs):
+        """
+        x: (B,T,input_dim)
+        timestep: (B,) or int, diffusion step
+        local_cond: (B,T,local_cond_dim)
+        global_cond: (B,global_cond_dim)
+        output: (B,T,input_dim)
+        """
+        sample = einops.rearrange(sample, 'b h t -> b t h')
+
+        # 1. time
+        timesteps = timestep
+        if not torch.is_tensor(timesteps):
+            # TODO: this requires sync between CPU and GPU. So try to pass timesteps as tensors if you can
+            timesteps = torch.tensor([timesteps], dtype=torch.long, device=sample.device)
+        elif torch.is_tensor(timesteps) and len(timesteps.shape) == 0:
+            timesteps = timesteps[None].to(sample.device)
+        # broadcast to batch dimension in a way that's compatible with ONNX/Core ML
+        timesteps = timesteps.expand(sample.shape[0])
+
+        global_feature = self.diffusion_step_encoder(timesteps)
+
+        if global_cond is not None:
+            global_feature = torch.cat([
+                global_feature, global_cond
+            ], axis=-1)
+        
+        # encode local features
+        h_local = list()
+        if local_cond is not None:
+            local_cond = einops.rearrange(local_cond, 'b h t -> b t h')
+            resnet, resnet2 = self.local_cond_encoder
+            x = resnet(local_cond, global_feature)
+            h_local.append(x)
+            x = resnet2(local_cond, global_feature)
+            h_local.append(x)
+        
+        x = sample
+        h = []
+        for idx, (resnet, resnet2, downsample) in enumerate(self.down_modules):
+            x = resnet(x, global_feature)
+            if idx == 0 and len(h_local) > 0:
+                x = x + h_local[0]
+            x = resnet2(x, global_feature)
+            h.append(x)
+            x = downsample(x)
+
+        for mid_module in self.mid_modules:
+            x = mid_module(x, global_feature)
+
+        for idx, (resnet, resnet2, upsample) in enumerate(self.up_modules):
+            x = torch.cat((x, h.pop()), dim=1)
+            x = resnet(x, global_feature)
+            # The correct condition should be:
+            # if idx == (len(self.up_modules)-1) and len(h_local) > 0:
+            # However this change will break compatibility with published checkpoints.
+            # Therefore it is left as a comment.
+            if idx == len(self.up_modules) and len(h_local) > 0:
+                x = x + h_local[1]
+            x = resnet2(x, global_feature)
+            x = upsample(x)
+
+        x = self.final_conv(x)
+
+        x = einops.rearrange(x, 'b t h -> b h t')
+        return x
+</file>
+
+<file path="modules/multimodal_loss.py">
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import functools
+from typing import Callable, Optional
+from torch import Tensor
+from navsim.agents.diffusiondrive.transfuser_config import TransfuserConfig
+# from mmcv.ops import sigmoid_focal_loss as _sigmoid_focal_loss
+# from mmdet.models.losses import FocalLoss
+
+def reduce_loss(loss: Tensor, reduction: str) -> Tensor:
+    """Reduce loss as specified.
+
+    Args:
+        loss (Tensor): Elementwise loss tensor.
+        reduction (str): Options are "none", "mean" and "sum".
+
+    Return:
+        Tensor: Reduced loss tensor.
+    """
+    reduction_enum = F._Reduction.get_enum(reduction)
+    # none: 0, elementwise_mean:1, sum: 2
+    if reduction_enum == 0:
+        return loss
+    elif reduction_enum == 1:
+        return loss.mean()
+    elif reduction_enum == 2:
+        return loss.sum()
+
+def weight_reduce_loss(loss: Tensor,
+                       weight: Optional[Tensor] = None,
+                       reduction: str = 'mean',
+                       avg_factor: Optional[float] = None) -> Tensor:
+    """Apply element-wise weight and reduce loss.
+
+    Args:
+        loss (Tensor): Element-wise loss.
+        weight (Optional[Tensor], optional): Element-wise weights.
+            Defaults to None.
+        reduction (str, optional): Same as built-in losses of PyTorch.
+            Defaults to 'mean'.
+        avg_factor (Optional[float], optional): Average factor when
+            computing the mean of losses. Defaults to None.
+
+    Returns:
+        Tensor: Processed loss values.
+    """
+    # if weight is specified, apply element-wise weight
+    if weight is not None:
+        loss = loss * weight
+
+    # if avg_factor is not specified, just reduce the loss
+    if avg_factor is None:
+        loss = reduce_loss(loss, reduction)
+    else:
+        # if reduction is mean, then average the loss by avg_factor
+        if reduction == 'mean':
+            # Avoid causing ZeroDivisionError when avg_factor is 0.0,
+            # i.e., all labels of an image belong to ignore index.
+            eps = torch.finfo(torch.float32).eps
+            loss = loss.sum() / (avg_factor + eps)
+        # if reduction is 'none', then do nothing, otherwise raise an error
+        elif reduction != 'none':
+            raise ValueError('avg_factor can not be used with reduction="sum"')
+    return loss
+
+def py_sigmoid_focal_loss(pred,
+                          target,
+                          weight=None,
+                          gamma=2.0,
+                          alpha=0.25,
+                          reduction='mean',
+                          avg_factor=None):
+    """PyTorch version of `Focal Loss <https://arxiv.org/abs/1708.02002>`_.
+
+    Args:
+        pred (torch.Tensor): The prediction with shape (N, C), C is the
+            number of classes
+        target (torch.Tensor): The learning label of the prediction.
+        weight (torch.Tensor, optional): Sample-wise loss weight.
+        gamma (float, optional): The gamma for calculating the modulating
+            factor. Defaults to 2.0.
+        alpha (float, optional): A balanced form for Focal Loss.
+            Defaults to 0.25.
+        reduction (str, optional): The method used to reduce the loss into
+            a scalar. Defaults to 'mean'.
+        avg_factor (int, optional): Average factor that is used to average
+            the loss. Defaults to None.
+    """
+    pred_sigmoid = pred.sigmoid()
+    target = target.type_as(pred)
+    # Actually, pt here denotes (1 - pt) in the Focal Loss paper
+    pt = (1 - pred_sigmoid) * target + pred_sigmoid * (1 - target)
+    # Thus it's pt.pow(gamma) rather than (1 - pt).pow(gamma)
+    focal_weight = (alpha * target + (1 - alpha) *
+                    (1 - target)) * pt.pow(gamma)
+    loss = F.binary_cross_entropy_with_logits(
+        pred, target, reduction='none') * focal_weight
+    if weight is not None:
+        if weight.shape != loss.shape:
+            if weight.size(0) == loss.size(0):
+                # For most cases, weight is of shape (num_priors, ),
+                #  which means it does not have the second axis num_class
+                weight = weight.view(-1, 1)
+            else:
+                # Sometimes, weight per anchor per class is also needed. e.g.
+                #  in FSAF. But it may be flattened of shape
+                #  (num_priors x num_class, ), while loss is still of shape
+                #  (num_priors, num_class).
+                assert weight.numel() == loss.numel()
+                weight = weight.view(loss.size(0), -1)
+        assert weight.ndim == loss.ndim
+    loss = weight_reduce_loss(loss, weight, reduction, avg_factor)
+    return loss
+
+
+class LossComputer(nn.Module):
+    def __init__(self,config: TransfuserConfig):
+        self._config = config
+        super(LossComputer, self).__init__()
+        # self.focal_loss = FocalLoss(use_sigmoid=True, gamma=2.0, alpha=0.25, reduction='mean', loss_weight=1.0, activated=False)
+        self.cls_loss_weight = config.trajectory_cls_weight
+        self.reg_loss_weight = config.trajectory_reg_weight
+    def forward(self, poses_reg, poses_cls, targets, plan_anchor):
+        """
+        pred_traj: (bs, 20, 8, 3)
+        pred_cls: (bs, 20)
+        plan_anchor: (bs,20, 8, 2)
+        targets['trajectory']: (bs, 8, 3)
+        """
+        bs, num_mode, ts, d = poses_reg.shape
+        target_traj = targets["trajectory"]
+        dist = torch.linalg.norm(target_traj.unsqueeze(1)[...,:2] - plan_anchor, dim=-1)
+        dist = dist.mean(dim=-1)
+        mode_idx = torch.argmin(dist, dim=-1)
+        cls_target = mode_idx
+        mode_idx = mode_idx[...,None,None,None].repeat(1,1,ts,d)
+        best_reg = torch.gather(poses_reg, 1, mode_idx).squeeze(1)
+        # import ipdb; ipdb.set_trace()
+        # Calculate cls loss using focal loss
+        target_classes_onehot = torch.zeros([bs, num_mode],
+                                            dtype=poses_cls.dtype,
+                                            layout=poses_cls.layout,
+                                            device=poses_cls.device)
+        target_classes_onehot.scatter_(1, cls_target.unsqueeze(1), 1)
+
+        # Use py_sigmoid_focal_loss function for focal loss calculation
+        loss_cls = self.cls_loss_weight * py_sigmoid_focal_loss(
+            poses_cls,
+            target_classes_onehot,
+            weight=None,
+            gamma=2.0,
+            alpha=0.25,
+            reduction='mean',
+            avg_factor=None
+        )
+
+        # Calculate regression loss
+        reg_loss = self.reg_loss_weight * F.l1_loss(best_reg, target_traj)
+        # import ipdb; ipdb.set_trace()
+        # Combine classification and regression losses
+        ret_loss = loss_cls + reg_loss
+        return ret_loss
+</file>
+
+<file path="modules/scheduler.py">
+import math
+
+from torch.optim.lr_scheduler import _LRScheduler
+
+
+class WarmupCosLR(_LRScheduler):
+    def __init__(
+        self, optimizer, min_lr, lr, warmup_epochs, epochs, last_epoch=-1, verbose=False
+    ) -> None:
+        self.min_lr = min_lr
+        self.lr = lr
+        self.epochs = epochs
+        self.warmup_epochs = warmup_epochs
+        super(WarmupCosLR, self).__init__(optimizer, last_epoch, verbose)
+
+    def state_dict(self):
+        """Returns the state of the scheduler as a :class:`dict`.
+
+        It contains an entry for every variable in self.__dict__ which
+        is not the optimizer.
+        """
+        return {
+            key: value for key, value in self.__dict__.items() if key != "optimizer"
+        }
+
+    def load_state_dict(self, state_dict):
+        """Loads the schedulers state.
+
+        Args:
+            state_dict (dict): scheduler state. Should be an object returned
+                from a call to :meth:`state_dict`.
+        """
+        self.__dict__.update(state_dict)
+
+    def get_init_lr(self):
+        lr = self.lr / self.warmup_epochs
+        return lr
+
+    def get_lr(self):
+        if self.last_epoch < self.warmup_epochs:
+            lr = self.lr * (self.last_epoch + 1) / self.warmup_epochs
+        else:
+            lr = self.min_lr + 0.5 * (self.lr - self.min_lr) * (
+                1
+                + math.cos(
+                    math.pi
+                    * (self.last_epoch - self.warmup_epochs)
+                    / (self.epochs - self.warmup_epochs)
+                )
+            )
+        if "lr_scale" in self.optimizer.param_groups[0]:
+            return [lr * group["lr_scale"] for group in self.optimizer.param_groups]
+
+        return [lr for _ in self.optimizer.param_groups]
+</file>
+
+<file path="transfuser_agent.py">
+from typing import Any, List, Dict, Optional, Union
+
+import torch
+import torch.nn as nn
+from torch.optim import Optimizer
+from torch.optim.lr_scheduler import LRScheduler
+import pytorch_lightning as pl
+
+from navsim.agents.abstract_agent import AbstractAgent
+from navsim.agents.diffusiondrive.transfuser_config import TransfuserConfig
+
+from navsim.agents.diffusiondrive.transfuser_model_v2 import V2TransfuserModel as TransfuserModel
+
+from navsim.agents.diffusiondrive.transfuser_callback import TransfuserCallback 
+from navsim.agents.diffusiondrive.transfuser_loss import transfuser_loss
+from navsim.agents.diffusiondrive.transfuser_features import TransfuserFeatureBuilder, TransfuserTargetBuilder
+from navsim.common.dataclasses import SensorConfig
+from navsim.planning.training.abstract_feature_target_builder import AbstractFeatureBuilder, AbstractTargetBuilder
+from navsim.agents.diffusiondrive.modules.scheduler import WarmupCosLR
+from omegaconf import DictConfig, OmegaConf, open_dict
+import torch.optim as optim
+from navsim.common.dataclasses import AgentInput, Trajectory, SensorConfig
+def build_from_configs(obj, cfg: DictConfig, **kwargs):
+    if cfg is None:
+        return None
+    cfg = cfg.copy()
+    if isinstance(cfg, DictConfig):
+        OmegaConf.set_struct(cfg, False)
+    type = cfg.pop('type')
+    return getattr(obj, type)(**cfg, **kwargs)
+
+class TransfuserAgent(AbstractAgent):
+    """Agent interface for TransFuser baseline."""
+
+    def __init__(
+        self,
+        config: TransfuserConfig,
+        lr: float,
+        checkpoint_path: Optional[str] = None,
+    ):
+        """
+        Initializes TransFuser agent.
+        :param config: global config of TransFuser agent
+        :param lr: learning rate during training
+        :param checkpoint_path: optional path string to checkpoint, defaults to None
+        """
+        super().__init__()
+
+        self._config = config
+        self._lr = lr
+
+        self._checkpoint_path = checkpoint_path
+        self._transfuser_model = TransfuserModel(config)
+        self.init_from_pretrained()
+
+    def init_from_pretrained(self):
+        # import ipdb; ipdb.set_trace()
+        if self._checkpoint_path:
+            if torch.cuda.is_available():
+                checkpoint = torch.load(self._checkpoint_path)
+            else:
+                checkpoint = torch.load(self._checkpoint_path, map_location=torch.device('cpu'))
+            
+            state_dict = checkpoint['state_dict']
+            
+            # Remove 'agent.' prefix from keys if present
+            state_dict = {k.replace('agent.', ''): v for k, v in state_dict.items()}
+            
+            # Load state dict and get info about missing and unexpected keys
+            missing_keys, unexpected_keys = self.load_state_dict(state_dict, strict=False)
+            
+            if missing_keys:
+                print(f"Missing keys when loading pretrained weights: {missing_keys}")
+            if unexpected_keys:
+                print(f"Unexpected keys when loading pretrained weights: {unexpected_keys}")
+        else:
+            print("No checkpoint path provided. Initializing from scratch.")
+    def name(self) -> str:
+        """Inherited, see superclass."""
+        return self.__class__.__name__
+
+    def initialize(self) -> None:
+        """Inherited, see superclass."""
+        if torch.cuda.is_available():
+            state_dict: Dict[str, Any] = torch.load(self._checkpoint_path)["state_dict"]
+        else:
+            state_dict: Dict[str, Any] = torch.load(self._checkpoint_path, map_location=torch.device("cpu"))[
+                "state_dict"
+            ]
+        self.load_state_dict({k.replace("agent.", ""): v for k, v in state_dict.items()})
+
+
+    def get_sensor_config(self) -> SensorConfig:
+        """Inherited, see superclass."""
+        return SensorConfig.build_all_sensors(include=[3])
+
+    def get_target_builders(self) -> List[AbstractTargetBuilder]:
+        """Inherited, see superclass."""
+        return [TransfuserTargetBuilder(config=self._config)]
+
+    def get_feature_builders(self) -> List[AbstractFeatureBuilder]:
+        """Inherited, see superclass."""
+        return [TransfuserFeatureBuilder(config=self._config)]
+
+    def forward(self, features: Dict[str, torch.Tensor], targets: Dict[str, torch.Tensor]=None) -> Dict[str, torch.Tensor]:
+        """Inherited, see superclass."""
+        return self._transfuser_model(features,targets=targets)
+        
+    def compute_loss(
+        self,
+        features: Dict[str, torch.Tensor],
+        targets: Dict[str, torch.Tensor],
+        predictions: Dict[str, torch.Tensor],
+    ) -> torch.Tensor:
+        """Inherited, see superclass."""
+        return transfuser_loss(targets, predictions, self._config)
+
+    def get_optimizers(self) -> Union[Optimizer, Dict[str, Union[Optimizer, LRScheduler]]]:
+        """Inherited, see superclass."""
+        return self.get_coslr_optimizers()
+
+    def get_step_lr_optimizers(self):
+        optimizer = torch.optim.Adam(self._transfuser_model.parameters(), lr=self._lr, weight_decay=self._config.weight_decay)
+        scheduler = torch.optim.lr_scheduler.MultiStepLR(optimizer, milestones=self._config.lr_steps, gamma=0.1)
+        return {'optimizer': optimizer, 'lr_scheduler': scheduler}
+
+    def get_coslr_optimizers(self):
+        # import ipdb; ipdb.set_trace()
+        optimizer_cfg = dict(type=self._config.optimizer_type, 
+                            lr=self._lr, 
+                            weight_decay=self._config.weight_decay,
+                            paramwise_cfg=self._config.opt_paramwise_cfg
+                            )
+        scheduler_cfg = dict(type=self._config.scheduler_type,
+                            milestones=self._config.lr_steps,
+                            gamma=0.1,
+        )
+
+        optimizer_cfg = DictConfig(optimizer_cfg)
+        scheduler_cfg = DictConfig(scheduler_cfg)
+        
+        with open_dict(optimizer_cfg):
+            paramwise_cfg = optimizer_cfg.pop('paramwise_cfg', None)
+        
+        if paramwise_cfg:
+            params = []
+            pgs = [[] for _ in paramwise_cfg['name']]
+
+            for k, v in self._transfuser_model.named_parameters():
+                in_param_group = True
+                for i, (pattern, pg_cfg) in enumerate(paramwise_cfg['name'].items()):
+                    if pattern in k:
+                        pgs[i].append(v)
+                        in_param_group = False
+                if in_param_group:
+                    params.append(v)
+        else:
+            params = self._transfuser_model.parameters()
+        
+        optimizer = build_from_configs(optim, optimizer_cfg, params=params)
+        # import ipdb; ipdb.set_trace()
+        if paramwise_cfg:
+            for pg, (_, pg_cfg) in zip(pgs, paramwise_cfg['name'].items()):
+                cfg = {}
+                if 'lr_mult' in pg_cfg:
+                    cfg['lr'] = optimizer_cfg['lr'] * pg_cfg['lr_mult']
+                optimizer.add_param_group({'params': pg, **cfg})
+        
+        # scheduler = build_from_configs(optim.lr_scheduler, scheduler_cfg, optimizer=optimizer)
+        scheduler = WarmupCosLR(
+            optimizer=optimizer,
+            lr=self._lr,
+            min_lr=1e-6,
+            epochs=100,
+            warmup_epochs=3,
+        )
+        
+        if 'interval' in scheduler_cfg:
+            scheduler = {'scheduler': scheduler, 'interval': scheduler_cfg['interval']}
+        
+        return {'optimizer': optimizer, 'lr_scheduler': scheduler}
+
+    def get_training_callbacks(self) -> List[pl.Callback]:
+        """Inherited, see superclass."""
+        return [TransfuserCallback(self._config)]
+</file>
+
+<file path="transfuser_backbone.py">
+"""
+Implements the TransFuser vision backbone.
+"""
+
+import copy
+import math
+
+import timm
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+from navsim.agents.diffusiondrive.transfuser_config import TransfuserConfig
+
+
+class TransfuserBackbone(nn.Module):
+    """Multi-scale Fusion Transformer for image + LiDAR feature fusion."""
+
+    def __init__(self, config: TransfuserConfig):
+
+        super().__init__()
+        self.config = config
+        try:
+            self.image_encoder = timm.create_model(config.image_architecture, pretrained=True, features_only=True)
+        except Exception as e:
+            print(f"Failed to load image encoder with error: {e}")
+            self.image_encoder = timm.create_model(config.image_architecture, pretrained=True, features_only=True,
+                                                   pretrained_cfg_overlay=dict(file=config.bkb_path))
+        if config.use_ground_plane:
+            in_channels = 2 * config.lidar_seq_len
+        else:
+            in_channels = config.lidar_seq_len
+
+        if config.latent:
+            self.lidar_latent = nn.Parameter(
+                torch.randn(
+                    (1, in_channels, config.lidar_resolution_width, config.lidar_resolution_height),
+                    requires_grad=True,
+                )
+            )
+
+        self.avgpool_img = nn.AdaptiveAvgPool2d((self.config.img_vert_anchors, self.config.img_horz_anchors))
+
+        self.lidar_encoder = timm.create_model(
+            config.lidar_architecture,
+            pretrained=False,
+            in_chans=in_channels,
+            features_only=True,
+        )
+        self.global_pool_lidar = nn.AdaptiveAvgPool2d(output_size=1)
+        self.avgpool_lidar = nn.AdaptiveAvgPool2d((self.config.lidar_vert_anchors, self.config.lidar_horz_anchors))
+        lidar_time_frames = [1, 1, 1, 1]
+
+        self.global_pool_img = nn.AdaptiveAvgPool2d(output_size=1)
+        start_index = 0
+        # Some networks have a stem layer
+        if len(self.image_encoder.return_layers) > 4:
+            start_index += 1
+
+        self.transformers = nn.ModuleList(
+            [
+                GPT(
+                    n_embd=self.image_encoder.feature_info.info[start_index + i]["num_chs"],
+                    config=config,
+                    # lidar_video=self.lidar_video,
+                    lidar_time_frames=lidar_time_frames[i],
+                )
+                for i in range(4)
+            ]
+        )
+        self.lidar_channel_to_img = nn.ModuleList(
+            [
+                nn.Conv2d(
+                    self.lidar_encoder.feature_info.info[start_index + i]["num_chs"],
+                    self.image_encoder.feature_info.info[start_index + i]["num_chs"],
+                    kernel_size=1,
+                )
+                for i in range(4)
+            ]
+        )
+        self.img_channel_to_lidar = nn.ModuleList(
+            [
+                nn.Conv2d(
+                    self.image_encoder.feature_info.info[start_index + i]["num_chs"],
+                    self.lidar_encoder.feature_info.info[start_index + i]["num_chs"],
+                    kernel_size=1,
+                )
+                for i in range(4)
+            ]
+        )
+
+        self.num_image_features = self.image_encoder.feature_info.info[start_index + 3]["num_chs"]
+        # Typical encoders down-sample by a factor of 32
+        self.perspective_upsample_factor = (
+            self.image_encoder.feature_info.info[start_index + 3]["reduction"]
+            // self.config.perspective_downsample_factor
+        )
+
+        if self.config.transformer_decoder_join:
+            self.num_features = self.lidar_encoder.feature_info.info[start_index + 3]["num_chs"]
+        else:
+            if self.config.add_features:
+                self.lidar_to_img_features_end = nn.Linear(
+                    self.lidar_encoder.feature_info.info[start_index + 3]["num_chs"],
+                    self.image_encoder.feature_info.info[start_index + 3]["num_chs"],
+                )
+                # Number of features the encoder produces.
+                self.num_features = self.image_encoder.feature_info.info[start_index + 3]["num_chs"]
+            else:
+                # Number of features the encoder produces.
+                self.num_features = (
+                    self.image_encoder.feature_info.info[start_index + 3]["num_chs"]
+                    + self.lidar_encoder.feature_info.info[start_index + 3]["num_chs"]
+                )
+
+        # FPN fusion
+        channel = self.config.bev_features_channels
+        self.relu = nn.ReLU(inplace=True)
+        # top down
+        if self.config.detect_boxes or self.config.use_bev_semantic:
+            self.upsample = nn.Upsample(
+                scale_factor=self.config.bev_upsample_factor, mode="bilinear", align_corners=False
+            )
+            self.upsample2 = nn.Upsample(
+                size=(
+                    self.config.lidar_resolution_height // self.config.bev_down_sample_factor,
+                    self.config.lidar_resolution_width // self.config.bev_down_sample_factor,
+                ),
+                mode="bilinear",
+                align_corners=False,
+            )
+
+            self.up_conv5 = nn.Conv2d(channel, channel, (3, 3), padding=1)
+            self.up_conv4 = nn.Conv2d(channel, channel, (3, 3), padding=1)
+
+            # lateral
+            self.c5_conv = nn.Conv2d(self.lidar_encoder.feature_info.info[start_index + 3]["num_chs"], channel, (1, 1))
+
+    def top_down(self, x):
+
+        p5 = self.relu(self.c5_conv(x))
+        p4 = self.relu(self.up_conv5(self.upsample(p5)))
+        p3 = self.relu(self.up_conv4(self.upsample2(p4)))
+
+        return p3
+
+    def forward(self, image, lidar):
+        """
+        Image + LiDAR feature fusion using transformers
+        Args:
+            image_list (list): list of input images
+            lidar_list (list): list of input LiDAR BEV
+        """
+        image_features, lidar_features = image, lidar
+
+        if self.config.latent:
+            batch_size = lidar.shape[0]
+            lidar_features = self.lidar_latent.repeat(batch_size, 1, 1, 1)
+
+        # Generate an iterator for all the layers in the network that one can loop through.
+        image_layers = iter(self.image_encoder.items())
+        lidar_layers = iter(self.lidar_encoder.items())
+        # import ipdb; ipdb.set_trace()
+        # Stem layer.
+        # In some architectures the stem is not a return layer, so we need to skip it.
+        if len(self.image_encoder.return_layers) > 4:
+            image_features = self.forward_layer_block(image_layers, self.image_encoder.return_layers, image_features)
+        if len(self.lidar_encoder.return_layers) > 4:
+            lidar_features = self.forward_layer_block(lidar_layers, self.lidar_encoder.return_layers, lidar_features)
+
+        # Loop through the 4 blocks of the network.
+        for i in range(4):
+            image_features = self.forward_layer_block(image_layers, self.image_encoder.return_layers, image_features)
+            lidar_features = self.forward_layer_block(lidar_layers, self.lidar_encoder.return_layers, lidar_features)
+
+            image_features, lidar_features = self.fuse_features(image_features, lidar_features, i)
+
+        if self.config.detect_boxes or self.config.use_bev_semantic:
+            x4 = lidar_features
+
+        image_feature_grid = None
+        if self.config.use_semantic or self.config.use_depth:
+            image_feature_grid = image_features
+
+        if self.config.transformer_decoder_join:
+            fused_features = lidar_features
+        else:
+            image_features = self.global_pool_img(image_features)
+            image_features = torch.flatten(image_features, 1)
+            lidar_features = self.global_pool_lidar(lidar_features)
+            lidar_features = torch.flatten(lidar_features, 1)
+
+            if self.config.add_features:
+                lidar_features = self.lidar_to_img_features_end(lidar_features)
+                fused_features = image_features + lidar_features
+            else:
+                fused_features = torch.cat((image_features, lidar_features), dim=1)
+
+        if self.config.detect_boxes or self.config.use_bev_semantic:
+            features = self.top_down(x4)
+        else:
+            features = None
+
+        return features, fused_features, image_feature_grid
+
+    def forward_layer_block(self, layers, return_layers, features):
+        """
+        Run one forward pass to a block of layers from a TIMM neural network and returns the result.
+        Advances the whole network by just one block
+        :param layers: Iterator starting at the current layer block
+        :param return_layers: TIMM dictionary describing at which intermediate layers features are returned.
+        :param features: Input features
+        :return: Processed features
+        """
+        for name, module in layers:
+            features = module(features)
+            if name in return_layers:
+                break
+        return features
+
+    def fuse_features(self, image_features, lidar_features, layer_idx):
+        """
+        Perform a TransFuser feature fusion block using a Transformer module.
+        :param image_features: Features from the image branch
+        :param lidar_features: Features from the LiDAR branch
+        :param layer_idx: Transformer layer index.
+        :return: image_features and lidar_features with added features from the other branch.
+        """
+        image_embd_layer = self.avgpool_img(image_features)
+        lidar_embd_layer = self.avgpool_lidar(lidar_features)
+
+        lidar_embd_layer = self.lidar_channel_to_img[layer_idx](lidar_embd_layer)
+
+        image_features_layer, lidar_features_layer = self.transformers[layer_idx](image_embd_layer, lidar_embd_layer)
+        lidar_features_layer = self.img_channel_to_lidar[layer_idx](lidar_features_layer)
+
+        image_features_layer = F.interpolate(
+            image_features_layer,
+            size=(image_features.shape[2], image_features.shape[3]),
+            mode="bilinear",
+            align_corners=False,
+        )
+        lidar_features_layer = F.interpolate(
+            lidar_features_layer,
+            size=(lidar_features.shape[2], lidar_features.shape[3]),
+            mode="bilinear",
+            align_corners=False,
+        )
+
+        image_features = image_features + image_features_layer
+        lidar_features = lidar_features + lidar_features_layer
+
+        return image_features, lidar_features
+
+
+class GPT(nn.Module):
+    """The full GPT language backbone, with a context size of block_size."""
+
+    # def __init__(self, n_embd, config, lidar_video, lidar_time_frames):
+    def __init__(self, n_embd, config, lidar_time_frames):
+        super().__init__()
+        self.n_embd = n_embd
+        # We currently only support seq len 1
+        self.seq_len = 1
+        self.lidar_seq_len = config.lidar_seq_len
+        self.config = config
+        self.lidar_time_frames = lidar_time_frames
+
+        # positional embedding parameter (learnable), image + lidar
+        self.pos_emb = nn.Parameter(
+            torch.zeros(
+                1,
+                self.seq_len * self.config.img_vert_anchors * self.config.img_horz_anchors
+                + lidar_time_frames * self.config.lidar_vert_anchors * self.config.lidar_horz_anchors,
+                self.n_embd,
+            )
+        )
+
+        self.drop = nn.Dropout(config.embd_pdrop)
+
+        # transformer
+        self.blocks = nn.Sequential(
+            *[
+                Block(n_embd, config.n_head, config.block_exp, config.attn_pdrop, config.resid_pdrop)
+                for layer in range(config.n_layer)
+            ]
+        )
+
+        # decoder head
+        self.ln_f = nn.LayerNorm(n_embd)
+
+        self.apply(self._init_weights)
+
+    def _init_weights(self, module):
+        if isinstance(module, nn.Linear):
+            module.weight.data.normal_(
+                mean=self.config.gpt_linear_layer_init_mean,
+                std=self.config.gpt_linear_layer_init_std,
+            )
+            if module.bias is not None:
+                module.bias.data.zero_()
+        elif isinstance(module, nn.LayerNorm):
+            module.bias.data.zero_()
+            module.weight.data.fill_(self.config.gpt_layer_norm_init_weight)
+
+    def forward(self, image_tensor, lidar_tensor):
+        """
+        Args:
+            image_tensor (tensor): B*4*seq_len, C, H, W
+            lidar_tensor (tensor): B*seq_len, C, H, W
+        """
+
+        bz = lidar_tensor.shape[0]
+        lidar_h, lidar_w = lidar_tensor.shape[2:4]
+
+        img_h, img_w = image_tensor.shape[2:4]
+
+        assert self.seq_len == 1
+        image_tensor = image_tensor.permute(0, 2, 3, 1).contiguous().view(bz, -1, self.n_embd)
+        lidar_tensor = lidar_tensor.permute(0, 2, 3, 1).contiguous().view(bz, -1, self.n_embd)
+
+        token_embeddings = torch.cat((image_tensor, lidar_tensor), dim=1)
+
+        x = self.drop(self.pos_emb + token_embeddings)
+        x = self.blocks(x)  # (B, an * T, C)
+        x = self.ln_f(x)  # (B, an * T, C)
+
+        image_tensor_out = (
+            x[:, : self.seq_len * self.config.img_vert_anchors * self.config.img_horz_anchors, :]
+            .view(bz * self.seq_len, img_h, img_w, -1)
+            .permute(0, 3, 1, 2)
+            .contiguous()
+        )
+        lidar_tensor_out = (
+            x[
+                :,
+                self.seq_len * self.config.img_vert_anchors * self.config.img_horz_anchors :,
+                :,
+            ]
+            .view(bz, lidar_h, lidar_w, -1)
+            .permute(0, 3, 1, 2)
+            .contiguous()
+        )
+
+        return image_tensor_out, lidar_tensor_out
+
+
+class SelfAttention(nn.Module):
+    """
+    A vanilla multi-head masked self-attention layer with a projection at the
+    end.
+    """
+
+    def __init__(self, n_embd, n_head, attn_pdrop, resid_pdrop):
+        super().__init__()
+        assert n_embd % n_head == 0
+        # key, query, value projections for all heads
+        self.key = nn.Linear(n_embd, n_embd)
+        self.query = nn.Linear(n_embd, n_embd)
+        self.value = nn.Linear(n_embd, n_embd)
+        # regularization
+        self.attn_drop = nn.Dropout(attn_pdrop)
+        self.resid_drop = nn.Dropout(resid_pdrop)
+        # output projection
+        self.proj = nn.Linear(n_embd, n_embd)
+        self.n_head = n_head
+
+    def forward(self, x):
+        b, t, c = x.size()
+
+        # calculate query, key, values for all heads in batch and move head
+        # forward to be the batch dim
+        k = self.key(x).view(b, t, self.n_head, c // self.n_head).transpose(1, 2)  # (b, nh, t, hs)
+        q = self.query(x).view(b, t, self.n_head, c // self.n_head).transpose(1, 2)  # (b, nh, t, hs)
+        v = self.value(x).view(b, t, self.n_head, c // self.n_head).transpose(1, 2)  # (b, nh, t, hs)
+
+        # self-attend: (b, nh, t, hs) x (b, nh, hs, t) -> (b, nh, t, t)
+        att = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(k.size(-1)))
+        att = F.softmax(att, dim=-1)
+        att = self.attn_drop(att)
+        y = att @ v  # (b, nh, t, t) x (b, nh, t, hs) -> (b, nh, t, hs)
+        y = y.transpose(1, 2).contiguous().view(b, t, c)  # re-assemble all head outputs side by side
+
+        # output projection
+        y = self.resid_drop(self.proj(y))
+        return y
+
+
+class Block(nn.Module):
+    """an unassuming Transformer block"""
+
+    def __init__(self, n_embd, n_head, block_exp, attn_pdrop, resid_pdrop):
+        super().__init__()
+        self.ln1 = nn.LayerNorm(n_embd)
+        self.ln2 = nn.LayerNorm(n_embd)
+        self.attn = SelfAttention(n_embd, n_head, attn_pdrop, resid_pdrop)
+        self.mlp = nn.Sequential(
+            nn.Linear(n_embd, block_exp * n_embd),
+            nn.ReLU(True),  # changed from GELU
+            nn.Linear(block_exp * n_embd, n_embd),
+            nn.Dropout(resid_pdrop),
+        )
+
+    def forward(self, x):
+        x = x + self.attn(self.ln1(x))
+        x = x + self.mlp(self.ln2(x))
+
+        return x
+
+
+class MultiheadAttentionWithAttention(nn.Module):
+    """
+    MultiheadAttention that also return attention weights
+    """
+
+    def __init__(self, n_embd, n_head, pdrop):
+        super().__init__()
+        assert n_embd % n_head == 0
+        # key, query, value projections for all heads
+        self.key = nn.Linear(n_embd, n_embd)
+        self.query = nn.Linear(n_embd, n_embd)
+        self.value = nn.Linear(n_embd, n_embd)
+        # regularization
+        self.attn_drop = nn.Dropout(pdrop)
+        self.resid_drop = nn.Dropout(pdrop)
+        # output projection
+        self.proj = nn.Linear(n_embd, n_embd)
+        self.n_head = n_head
+
+    def forward(self, q_in, k_in, v_in):
+        b, t, c = q_in.size()
+        _, t_mem, _ = k_in.size()
+
+        # calculate query, key, values for all heads in batch and move head
+        # forward to be the batch dim
+        q = self.query(q_in).view(b, t, self.n_head, c // self.n_head).transpose(1, 2)  # (b, nh, t, hs)
+        k = self.key(k_in).view(b, t_mem, self.n_head, c // self.n_head).transpose(1, 2)  # (b, nh, t, hs)
+        v = self.value(v_in).view(b, t_mem, self.n_head, c // self.n_head).transpose(1, 2)  # (b, nh, t, hs)
+
+        # self-attend: (b, nh, t, hs) x (b, nh, hs, t) -> (b, nh, t, t)
+        att = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(k.size(-1)))
+        att = F.softmax(att, dim=-1)
+        att = self.attn_drop(att)
+        y = att @ v  # (b, nh, t, t) x (b, nh, t, hs) -> (b, nh, t, hs)
+        y = y.transpose(1, 2).contiguous().view(b, t, c)  # re-assemble all head outputs side by side
+
+        # output projection
+        y = self.resid_drop(self.proj(y))
+        attention = torch.mean(att, dim=1)  # Average attention over heads
+        return y, attention
+
+
+class TransformerDecoderLayerWithAttention(nn.Module):
+    """A Transformer decoder that returns the attentions."""
+
+    def __init__(
+        self,
+        d_model,
+        nhead,
+        dim_feedforward=2048,
+        dropout=0.1,
+        activation=F.relu,
+        layer_norm_eps=1e-5,
+    ):
+        super().__init__()
+        self.self_attn = MultiheadAttentionWithAttention(d_model, nhead, dropout)
+        self.multihead_attn = MultiheadAttentionWithAttention(d_model, nhead, dropout)
+        self.linear1 = nn.Linear(d_model, dim_feedforward)
+        self.dropout = nn.Dropout(dropout)
+        self.linear2 = nn.Linear(dim_feedforward, d_model)
+
+        self.norm1 = nn.LayerNorm(d_model, eps=layer_norm_eps)
+        self.norm2 = nn.LayerNorm(d_model, eps=layer_norm_eps)
+        self.norm3 = nn.LayerNorm(d_model, eps=layer_norm_eps)
+        self.dropout1 = nn.Dropout(dropout)
+        self.dropout2 = nn.Dropout(dropout)
+        self.dropout3 = nn.Dropout(dropout)
+
+        self.activation = activation
+
+    def forward(self, tgt, memory):
+        x = tgt
+        tmp, _ = self.self_attn(x, x, x)
+        x = self.norm1(x + self.dropout1(tmp))
+        tmp, attention = self.multihead_attn(x, memory, memory)
+        x = self.norm2(x + self.dropout2(tmp))
+        tmp = self.linear2(self.dropout(self.activation(self.linear1(x))))
+        x = self.norm3(x + self.dropout3(tmp))
+
+        return x, attention
+
+
+class TransformerDecoderWithAttention(nn.Module):
+    """A Transformer decoder that returns the attentions."""
+
+    def __init__(self, layers, num_layers, norm=None):
+        super().__init__()
+        self.layers = nn.ModuleList([copy.deepcopy(layers) for i in range(num_layers)])
+        self.num_layers = num_layers
+        self.norm = norm
+
+    def forward(self, queries, memory):
+        output = queries
+        attentions = []
+        for mod in self.layers:
+            output, attention = mod(output, memory)
+            attentions.append(attention)
+
+        if self.norm is not None:
+            output = self.norm(output)
+
+        avg_attention = torch.mean(torch.stack(attentions), dim=0)
+        return output, avg_attention
+</file>
+
+<file path="transfuser_callback.py">
+from typing import Any, Dict, Optional, Union
+from PIL import ImageColor
+
+import cv2
+import numpy as np
+import numpy.typing as npt
+
+import torch
+import torchvision.utils as vutils
+import pytorch_lightning as pl
+
+from nuplan.common.actor_state.oriented_box import OrientedBox
+from nuplan.common.actor_state.state_representation import StateSE2
+from nuplan.common.maps.abstract_map import SemanticMapLayer
+
+from navsim.agents.diffusiondrive.transfuser_features import BoundingBox2DIndex
+from navsim.agents.diffusiondrive.transfuser_config import TransfuserConfig
+from navsim.visualization.config import MAP_LAYER_CONFIG, AGENT_CONFIG
+
+
+class TransfuserCallback(pl.Callback):
+    """Visualization Callback for TransFuser during training."""
+
+    def __init__(
+        self,
+        config: TransfuserConfig,
+        num_plots: int = 3,
+        num_rows: int = 2,
+        num_columns: int = 2,
+    ) -> None:
+        """
+        Initializes the visualization callback.
+        :param config: global config dataclass of TransFuser
+        :param num_plots: number of images tiles, defaults to 3
+        :param num_rows: number of rows in image tile, defaults to 2
+        :param num_columns: number of columns in image tile, defaults to 2
+        """
+
+        self._config = config
+
+        self._num_plots = num_plots
+        self._num_rows = num_rows
+        self._num_columns = num_columns
+
+    def on_validation_epoch_start(self, trainer: pl.Trainer, lightning_module: pl.LightningModule) -> None:
+        """Inherited, see superclass."""
+        pass
+
+    def on_validation_epoch_end(self, trainer: pl.Trainer, lightning_module: pl.LightningModule) -> None:
+        """Inherited, see superclass."""
+        pass
+        """
+        device = lightning_module.device
+        for idx_plot in range(self._num_plots):
+            features, targets = next(iter(trainer.val_dataloaders))
+            features, targets = dict_to_device(features, device), dict_to_device(targets, device)
+            with torch.no_grad():
+                predictions = lightning_module.agent.forward(features)
+
+            features, targets, predictions = (
+                dict_to_device(features, "cpu"),
+                dict_to_device(targets, "cpu"),
+                dict_to_device(predictions, "cpu"),
+            )
+            grid = self._visualize_model(features, targets, predictions)
+            trainer.logger.experiment.add_image(f"val_plot_{idx_plot}", grid, global_step=trainer.current_epoch)
+        """
+
+    def on_test_epoch_start(self, trainer: pl.Trainer, lightning_module: pl.LightningModule) -> None:
+        """Inherited, see superclass."""
+        pass
+
+    def on_test_epoch_end(self, trainer: pl.Trainer, lightning_module: pl.LightningModule) -> None:
+        """Inherited, see superclass."""
+        pass
+
+    def on_train_epoch_start(self, trainer: pl.Trainer, lightning_module: pl.LightningModule) -> None:
+        """Inherited, see superclass."""
+        pass
+        # device = lightning_module.device
+        # for idx_plot in range(self._num_plots):
+        #     features, targets = next(iter(trainer.train_dataloader))
+        #     features, targets = dict_to_device(features, device), dict_to_device(targets, device)
+        #     lightning_module.agent.eval()
+        #     with torch.no_grad():
+        #         predictions = lightning_module.agent.forward(features,targets)
+
+        #     features, targets, predictions = (
+        #         dict_to_device(features, "cpu"),
+        #         dict_to_device(targets, "cpu"),
+        #         dict_to_device(predictions, "cpu"),
+        #     )
+        #     grid = self._visualize_model(features, targets, predictions)
+        #     trainer.logger.experiment.add_image(f"train_plot_{idx_plot}", grid, global_step=trainer.current_epoch)
+
+
+    def on_train_epoch_end(
+        self, trainer: pl.Trainer, lightning_module: pl.LightningModule, unused: Optional[Any] = None
+    ) -> None:
+        """Inherited, see superclass."""
+        pass
+        """
+        device = lightning_module.device
+        for idx_plot in range(self._num_plots):
+            features, targets = next(iter(trainer.train_dataloader))
+            features, targets = dict_to_device(features, device), dict_to_device(targets, device)
+            with torch.no_grad():
+                predictions = lightning_module.agent.forward(features,targets)
+
+            features, targets, predictions = (
+                dict_to_device(features, "cpu"),
+                dict_to_device(targets, "cpu"),
+                dict_to_device(predictions, "cpu"),
+            )
+            grid = self._visualize_model(features, targets, predictions)
+            trainer.logger.experiment.add_image(f"train_plot_{idx_plot}", grid, global_step=trainer.current_epoch)
+        """
+
+    def _visualize_model(
+        self,
+        features: Dict[str, torch.Tensor],
+        targets: Dict[str, torch.Tensor],
+        predictions: Dict[str, torch.Tensor],
+    ) -> torch.Tensor:
+        """
+        Create tile of input-output visualizations for TransFuser.
+        :param features: dictionary of feature names and tensors
+        :param targets: dictionary of target names and tensors
+        :param predictions: dictionary of target names and predicted tensors
+        :return: image tiles as RGB tensors
+        """
+        camera = features["camera_feature"].permute(0, 2, 3, 1).numpy()
+        bev = targets["bev_semantic_map"].numpy()
+        lidar_map = features["lidar_feature"].squeeze(1).numpy()
+        agent_labels = targets["agent_labels"].numpy()
+        agent_states = targets["agent_states"].numpy()
+        trajectory = targets["trajectory"].numpy()
+
+        pred_bev = predictions["bev_semantic_map"].argmax(1).numpy()
+        pred_agent_labels = predictions["agent_labels"].sigmoid().numpy()
+        pred_agent_states = predictions["agent_states"].numpy()
+        pred_trajectory = predictions["trajectory"].numpy()
+
+        plots = []
+        for sample_idx in range(self._num_rows * self._num_columns):
+            plot = np.zeros((256, 768, 3), dtype=np.uint8)
+            plot[:128, :512] = (camera[sample_idx] * 255).astype(np.uint8)[::2, ::2]
+
+            plot[128:, :256] = semantic_map_to_rgb(bev[sample_idx], self._config)
+            plot[128:, 256:512] = semantic_map_to_rgb(pred_bev[sample_idx], self._config)
+
+            agent_states_ = agent_states[sample_idx][agent_labels[sample_idx]]
+            pred_agent_states_ = pred_agent_states[sample_idx][pred_agent_labels[sample_idx] > 0.5]
+            plot[:, 512:] = lidar_map_to_rgb(
+                lidar_map[sample_idx],
+                agent_states_,
+                pred_agent_states_,
+                trajectory[sample_idx],
+                pred_trajectory[sample_idx],
+                self._config,
+            )
+
+            plots.append(torch.tensor(plot).permute(2, 0, 1))
+
+        return vutils.make_grid(plots, normalize=False, nrow=self._num_rows)
+
+
+def dict_to_device(dict: Dict[str, torch.Tensor], device: Union[torch.device, str]) -> Dict[str, torch.Tensor]:
+    """
+    Helper function to move tensors from dictionary to device.
+    :param dict: dictionary of names and tensors
+    :param device: torch device to move tensors to
+    :return: dictionary with tensors on specified device
+    """
+    for key in dict.keys():
+        dict[key] = dict[key].to(device)
+    return dict
+
+
+def semantic_map_to_rgb(semantic_map: npt.NDArray[np.int64], config: TransfuserConfig) -> npt.NDArray[np.uint8]:
+    """
+    Convert semantic map to RGB image.
+    :param semantic_map: numpy array of segmentation map (multi-channel)
+    :param config: global config dataclass of TransFuser
+    :return: RGB image as numpy array
+    """
+
+    height, width = semantic_map.shape[:2]
+    rgb_map = np.ones((height, width, 3), dtype=np.uint8) * 255
+
+    for label in range(1, config.num_bev_classes):
+
+        if config.bev_semantic_classes[label][0] == "linestring":
+            hex_color = MAP_LAYER_CONFIG[SemanticMapLayer.BASELINE_PATHS]["line_color"]
+        else:
+            layer = config.bev_semantic_classes[label][-1][0]  # take color of first element
+            hex_color = (
+                AGENT_CONFIG[layer]["fill_color"]
+                if layer in AGENT_CONFIG.keys()
+                else MAP_LAYER_CONFIG[layer]["fill_color"]
+            )
+
+        rgb_map[semantic_map == label] = ImageColor.getcolor(hex_color, "RGB")
+    return rgb_map[::-1, ::-1]
+
+
+def lidar_map_to_rgb(
+    lidar_map: npt.NDArray[np.int64],
+    agent_states: npt.NDArray[np.float32],
+    pred_agent_states: npt.NDArray[np.float32],
+    trajectory: npt.NDArray[np.float32],
+    pred_trajectory: npt.NDArray[np.float32],
+    config: TransfuserConfig,
+) -> npt.NDArray[np.uint8]:
+    """
+    Converts lidar histogram map with predictions and targets to RGB.
+    :param lidar_map: lidar histogram raster
+    :param agent_states: target agent bounding box states
+    :param pred_agent_states: predicted agent bounding box states
+    :param trajectory: target trajectory of human operator
+    :param pred_trajectory: predicted trajectory of agent
+    :param config: global config dataclass of TransFuser
+    :return: RGB image for training visualization
+    """
+    gt_color, pred_color = (0, 255, 0), (255, 0, 0)
+    point_size = 4
+
+    height, width = lidar_map.shape[:2]
+
+    def coords_to_pixel(coords):
+        """Convert local coordinates to pixel indices."""
+        pixel_center = np.array([[height / 2.0, width / 2.0]])
+        coords_idcs = (coords / config.bev_pixel_size) + pixel_center
+        return coords_idcs.astype(np.int32)
+
+    rgb_map = (lidar_map * 255).astype(np.uint8)
+    rgb_map = 255 - rgb_map[..., None].repeat(3, axis=-1)
+
+    for color, agent_state_array in zip([gt_color, pred_color], [agent_states, pred_agent_states]):
+        for agent_state in agent_state_array:
+            agent_box = OrientedBox(
+                StateSE2(*agent_state[BoundingBox2DIndex.STATE_SE2]),
+                agent_state[BoundingBox2DIndex.LENGTH],
+                agent_state[BoundingBox2DIndex.WIDTH],
+                1.0,
+            )
+            exterior = np.array(agent_box.geometry.exterior.coords).reshape((-1, 1, 2))
+            exterior = coords_to_pixel(exterior)
+            exterior = np.flip(exterior, axis=-1)
+            cv2.polylines(rgb_map, [exterior], isClosed=True, color=color, thickness=2)
+
+    for color, traj in zip([gt_color, pred_color], [trajectory, pred_trajectory]):
+        trajectory_indices = coords_to_pixel(traj[:, :2])
+        for x, y in trajectory_indices:
+            cv2.circle(rgb_map, (y, x), point_size, color, -1)  # -1 fills the circle
+
+    return rgb_map[::-1, ::-1]
+
+
+def debug_lidar_map_to_rgb(
+    lidar_map: npt.NDArray[np.int64],
+    agent_states: npt.NDArray[np.float32],
+    pred_agent_states: npt.NDArray[np.float32],
+    trajectory: npt.NDArray[np.float32],
+    pred_trajectory: npt.NDArray[np.float32],
+    config: TransfuserConfig,
+) -> npt.NDArray[np.uint8]:
+    """
+    Converts lidar histogram map with predictions and targets to RGB.
+    :param lidar_map: lidar histogram raster
+    :param agent_states: target agent bounding box states
+    :param pred_agent_states: predicted agent bounding box states
+    :param trajectory: target trajectory of human operator
+    :param pred_trajectory: predicted trajectory of agent
+    :param config: global config dataclass of TransFuser
+    :return: RGB image for training visualization
+    """
+    import ipdb; ipdb.set_trace()
+    gt_color, pred_color = (0, 255, 0), (255, 0, 0)
+    point_size = 4
+
+    height, width = lidar_map.shape[:2]
+    canvas = np.zeros_like(lidar_map)
+    lidar_map = canvas
+    def coords_to_pixel(coords):
+        """Convert local coordinates to pixel indices."""
+        pixel_center = np.array([[height / 2.0, width / 2.0]])
+        coords_idcs = (coords / config.bev_pixel_size) + pixel_center
+        return coords_idcs.astype(np.int32)
+
+    rgb_map = (lidar_map * 255).astype(np.uint8)
+    # rgb_map = 255 - rgb_map[..., None].repeat(3, axis=-1)
+    rgb_map = rgb_map[..., None].repeat(3, axis=-1)
+
+    # for color, traj in zip([gt_color, pred_color], [trajectory, pred_trajectory]):
+    traj = trajectory
+    color = gt_color
+    trajectory_indices = coords_to_pixel(traj[:, :2])
+    for x, y in trajectory_indices:
+        cv2.circle(rgb_map, (y, x), point_size, color, -1)  # -1 fills the circle
+    import ipdb; ipdb.set_trace()
+    return rgb_map[::-1, ::-1]
+</file>
+
+<file path="transfuser_config.py">
+from dataclasses import dataclass
+from typing import Tuple, List
+
+import numpy as np
+from nuplan.common.maps.abstract_map import SemanticMapLayer
+from nuplan.common.actor_state.tracked_objects_types import TrackedObjectType
+from nuplan.planning.simulation.trajectory.trajectory_sampling import TrajectorySampling
+
+
+@dataclass
+class TransfuserConfig:
+    """Global TransFuser config."""
+
+    trajectory_sampling: TrajectorySampling = TrajectorySampling(time_horizon=4, interval_length=0.5)
+
+    image_architecture: str = "resnet34"
+    lidar_architecture: str = "resnet34"
+    bkb_path: str = "/home16T/lq/code/DiffusionDrive/pytorch_model.bin"
+    plan_anchor_path: str = "/home16T/lq/code/DiffusionDrive/kmeans_navsim_traj_20.npy"
+
+    latent: bool = False
+    latent_rad_thresh: float = 4 * np.pi / 9
+
+    max_height_lidar: float = 100.0
+    pixels_per_meter: float = 4.0
+    hist_max_per_pixel: int = 5
+
+    lidar_min_x: float = -32
+    lidar_max_x: float = 32
+    lidar_min_y: float = -32
+    lidar_max_y: float = 32
+
+    lidar_split_height: float = 0.2
+    use_ground_plane: bool = False
+
+    # new
+    lidar_seq_len: int = 1
+
+    camera_width: int = 1024
+    camera_height: int = 256
+    lidar_resolution_width = 256
+    lidar_resolution_height = 256
+
+    img_vert_anchors: int = 256 // 32
+    img_horz_anchors: int = 1024 // 32
+    lidar_vert_anchors: int = 256 // 32
+    lidar_horz_anchors: int = 256 // 32
+
+    block_exp = 4
+    n_layer = 2  # Number of transformer layers used in the vision backbone
+    n_head = 4
+    n_scale = 4
+    embd_pdrop = 0.1
+    resid_pdrop = 0.1
+    attn_pdrop = 0.1
+    # Mean of the normal distribution initialization for linear layers in the GPT
+    gpt_linear_layer_init_mean = 0.0
+    # Std of the normal distribution initialization for linear layers in the GPT
+    gpt_linear_layer_init_std = 0.02
+    # Initial weight of the layer norms in the gpt.
+    gpt_layer_norm_init_weight = 1.0
+
+    perspective_downsample_factor = 1
+    transformer_decoder_join = True
+    detect_boxes = True
+    use_bev_semantic = True
+    use_semantic = False
+    use_depth = False
+    add_features = True
+
+    # Transformer
+    tf_d_model: int = 256
+    tf_d_ffn: int = 1024
+    tf_num_layers: int = 3
+    tf_num_head: int = 8
+    tf_dropout: float = 0.3
+
+    # detection
+    num_bounding_boxes: int = 30
+
+    # loss weights
+    trajectory_weight: float = 1.0  #12.0
+    trajectory_cls_weight: float = 2.0
+    trajectory_reg_weight: float = 8.0
+    
+    imf_loss_weight: float = 10.0#新增
+    agent_class_weight: float = 2.0
+    agent_box_weight: float = 1.0
+    bev_semantic_weight: float = 5.0
+    use_ema: bool = False
+    # BEV mapping
+    bev_semantic_classes = {
+        1: ("polygon", [SemanticMapLayer.LANE, SemanticMapLayer.INTERSECTION]),  # road
+        2: ("polygon", [SemanticMapLayer.WALKWAYS]),  # walkways
+        3: ("linestring", [SemanticMapLayer.LANE, SemanticMapLayer.LANE_CONNECTOR]),  # centerline
+        4: (
+            "box",
+            [
+                TrackedObjectType.CZONE_SIGN,
+                TrackedObjectType.BARRIER,
+                TrackedObjectType.TRAFFIC_CONE,
+                TrackedObjectType.GENERIC_OBJECT,
+            ],
+        ),  # static_objects
+        5: ("box", [TrackedObjectType.VEHICLE]),  # vehicles
+        6: ("box", [TrackedObjectType.PEDESTRIAN]),  # pedestrians
+    }
+
+    bev_pixel_width: int = lidar_resolution_width
+    bev_pixel_height: int = lidar_resolution_height // 2
+    bev_pixel_size: float = 0.25
+
+    num_bev_classes = 7
+    bev_features_channels: int = 64
+    bev_down_sample_factor: int = 4
+    bev_upsample_factor: int = 2
+
+
+    # optmizer
+    weight_decay: float = 1e-2 #1e-4
+    lr_steps = [70]
+    optimizer_type = "AdamW"
+    scheduler_type = "MultiStepLR"
+    cfg_lr_mult = 0.5
+    opt_paramwise_cfg = {
+        "name":{
+            "image_encoder":{
+                "lr_mult": cfg_lr_mult
+            }
+        }
+    }
+    # optimizer=dict(
+    #     type="AdamW",
+    #     lr=1e-4,
+    #     weight_decay=1e-6,
+    # )
+    # scheduler=dict(
+    #     type="MultiStepLR",
+    #     milestones=[90],
+    #     gamma=0.1,
+    # )
+    # Improved Mean Flow 配置
+    use_imf: bool = True  # 开关
+    imf_boundary_condition: bool = True  # 使用 u(z, t, t) 作为 v 的近似
+
+    @property
+    def bev_semantic_frame(self) -> Tuple[int, int]:
+        return (self.bev_pixel_height, self.bev_pixel_width)
+
+    @property
+    def bev_radius(self) -> float:
+        values = [self.lidar_min_x, self.lidar_max_x, self.lidar_min_y, self.lidar_max_y]
+        return max([abs(value) for value in values])
+</file>
+
+<file path="transfuser_features.py">
+from enum import IntEnum
+from typing import Any, Dict, List, Tuple
+import cv2
+import numpy as np
+import numpy.typing as npt
+
+import torch
+from torchvision import transforms
+
+from shapely import affinity
+from shapely.geometry import Polygon, LineString
+
+from nuplan.common.maps.abstract_map import AbstractMap, SemanticMapLayer, MapObject
+from nuplan.common.actor_state.oriented_box import OrientedBox
+from nuplan.common.actor_state.state_representation import StateSE2
+from nuplan.common.actor_state.tracked_objects_types import TrackedObjectType
+
+from navsim.agents.diffusiondrive.transfuser_config import TransfuserConfig
+from navsim.common.dataclasses import AgentInput, Scene, Annotations
+from navsim.common.enums import BoundingBoxIndex, LidarIndex
+from navsim.planning.scenario_builder.navsim_scenario_utils import tracked_object_types
+from navsim.planning.training.abstract_feature_target_builder import AbstractFeatureBuilder, AbstractTargetBuilder
+
+
+class TransfuserFeatureBuilder(AbstractFeatureBuilder):
+    """Input feature builder for TransFuser."""
+
+    def __init__(self, config: TransfuserConfig):
+        """
+        Initializes feature builder.
+        :param config: global config dataclass of TransFuser
+        """
+        self._config = config
+
+    def get_unique_name(self) -> str:
+        """Inherited, see superclass."""
+        return "transfuser_feature"
+
+    def compute_features(self, agent_input: AgentInput) -> Dict[str, torch.Tensor]:
+        """Inherited, see superclass."""
+        features = {}
+
+        features["camera_feature"] = self._get_camera_feature(agent_input)
+        features["lidar_feature"] = self._get_lidar_feature(agent_input)
+        features["status_feature"] = torch.concatenate(
+            [
+                torch.tensor(agent_input.ego_statuses[-1].driving_command, dtype=torch.float32),
+                torch.tensor(agent_input.ego_statuses[-1].ego_velocity, dtype=torch.float32),
+                torch.tensor(agent_input.ego_statuses[-1].ego_acceleration, dtype=torch.float32),
+            ],
+        )
+
+        return features
+
+    def _get_camera_feature(self, agent_input: AgentInput) -> torch.Tensor:
+        """
+        Extract stitched camera from AgentInput
+        :param agent_input: input dataclass
+        :return: stitched front view image as torch tensor
+        """
+
+        cameras = agent_input.cameras[-1]
+
+        # Crop to ensure 4:1 aspect ratio
+        l0 = cameras.cam_l0.image[28:-28, 416:-416]
+        f0 = cameras.cam_f0.image[28:-28]
+        r0 = cameras.cam_r0.image[28:-28, 416:-416]
+
+        # stitch l0, f0, r0 images
+        stitched_image = np.concatenate([l0, f0, r0], axis=1)
+        resized_image = cv2.resize(stitched_image, (1024, 256))
+        # resized_image = cv2.resize(stitched_image, (2048, 512))
+        tensor_image = transforms.ToTensor()(resized_image)
+
+        return tensor_image
+
+    def _get_lidar_feature(self, agent_input: AgentInput) -> torch.Tensor:
+        """
+        Compute LiDAR feature as 2D histogram, according to Transfuser
+        :param agent_input: input dataclass
+        :return: LiDAR histogram as torch tensors
+        """
+
+        # only consider (x,y,z) & swap axes for (N,3) numpy array
+        lidar_pc = agent_input.lidars[-1].lidar_pc[LidarIndex.POSITION].T
+
+        # NOTE: Code from
+        # https://github.com/autonomousvision/carla_garage/blob/main/team_code/data.py#L873
+        def splat_points(point_cloud):
+            # 256 x 256 grid
+            xbins = np.linspace(
+                self._config.lidar_min_x,
+                self._config.lidar_max_x,
+                (self._config.lidar_max_x - self._config.lidar_min_x) * int(self._config.pixels_per_meter) + 1,
+            )
+            ybins = np.linspace(
+                self._config.lidar_min_y,
+                self._config.lidar_max_y,
+                (self._config.lidar_max_y - self._config.lidar_min_y) * int(self._config.pixels_per_meter) + 1,
+            )
+            hist = np.histogramdd(point_cloud[:, :2], bins=(xbins, ybins))[0]
+            hist[hist > self._config.hist_max_per_pixel] = self._config.hist_max_per_pixel
+            overhead_splat = hist / self._config.hist_max_per_pixel
+            return overhead_splat
+
+        # Remove points above the vehicle
+        lidar_pc = lidar_pc[lidar_pc[..., 2] < self._config.max_height_lidar]
+        below = lidar_pc[lidar_pc[..., 2] <= self._config.lidar_split_height]
+        above = lidar_pc[lidar_pc[..., 2] > self._config.lidar_split_height]
+        above_features = splat_points(above)
+        if self._config.use_ground_plane:
+            below_features = splat_points(below)
+            features = np.stack([below_features, above_features], axis=-1)
+        else:
+            features = np.stack([above_features], axis=-1)
+        features = np.transpose(features, (2, 0, 1)).astype(np.float32)
+
+        return torch.tensor(features)
+
+
+class TransfuserTargetBuilder(AbstractTargetBuilder):
+    """Output target builder for TransFuser."""
+
+    def __init__(self, config: TransfuserConfig):
+        """
+        Initializes target builder.
+        :param config: global config dataclass of TransFuser
+        """
+        self._config = config
+
+    def get_unique_name(self) -> str:
+        """Inherited, see superclass."""
+        return "transfuser_target"
+
+    def compute_targets(self, scene: Scene) -> Dict[str, torch.Tensor]:
+        """Inherited, see superclass."""
+
+        trajectory = torch.tensor(
+            scene.get_future_trajectory(num_trajectory_frames=self._config.trajectory_sampling.num_poses).poses
+        )
+        frame_idx = scene.scene_metadata.num_history_frames - 1
+        annotations = scene.frames[frame_idx].annotations
+        ego_pose = StateSE2(*scene.frames[frame_idx].ego_status.ego_pose)
+
+        agent_states, agent_labels = self._compute_agent_targets(annotations)
+        bev_semantic_map = self._compute_bev_semantic_map(annotations, scene.map_api, ego_pose)
+
+        return {
+            "trajectory": trajectory,
+            "agent_states": agent_states,
+            "agent_labels": agent_labels,
+            "bev_semantic_map": bev_semantic_map,
+        }
+
+    def _compute_agent_targets(self, annotations: Annotations) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Extracts 2D agent bounding boxes in ego coordinates
+        :param annotations: annotation dataclass
+        :return: tuple of bounding box values and labels (binary)
+        """
+
+        max_agents = self._config.num_bounding_boxes
+        agent_states_list: List[npt.NDArray[np.float32]] = []
+
+        def _xy_in_lidar(x: float, y: float, config: TransfuserConfig) -> bool:
+            return (config.lidar_min_x <= x <= config.lidar_max_x) and (config.lidar_min_y <= y <= config.lidar_max_y)
+
+        for box, name in zip(annotations.boxes, annotations.names):
+            box_x, box_y, box_heading, box_length, box_width = (
+                box[BoundingBoxIndex.X],
+                box[BoundingBoxIndex.Y],
+                box[BoundingBoxIndex.HEADING],
+                box[BoundingBoxIndex.LENGTH],
+                box[BoundingBoxIndex.WIDTH],
+            )
+
+            if name == "vehicle" and _xy_in_lidar(box_x, box_y, self._config):
+                agent_states_list.append(np.array([box_x, box_y, box_heading, box_length, box_width], dtype=np.float32))
+
+        agents_states_arr = np.array(agent_states_list)
+
+        # filter num_instances nearest
+        agent_states = np.zeros((max_agents, BoundingBox2DIndex.size()), dtype=np.float32)
+        agent_labels = np.zeros(max_agents, dtype=bool)
+
+        if len(agents_states_arr) > 0:
+            distances = np.linalg.norm(agents_states_arr[..., BoundingBox2DIndex.POINT], axis=-1)
+            argsort = np.argsort(distances)[:max_agents]
+
+            # filter detections
+            agents_states_arr = agents_states_arr[argsort]
+            agent_states[: len(agents_states_arr)] = agents_states_arr
+            agent_labels[: len(agents_states_arr)] = True
+
+        return torch.tensor(agent_states), torch.tensor(agent_labels)
+
+    def _compute_bev_semantic_map(
+        self, annotations: Annotations, map_api: AbstractMap, ego_pose: StateSE2
+    ) -> torch.Tensor:
+        """
+        Creates sematic map in BEV
+        :param annotations: annotation dataclass
+        :param map_api: map interface of nuPlan
+        :param ego_pose: ego pose in global frame
+        :return: 2D torch tensor of semantic labels
+        """
+
+        bev_semantic_map = np.zeros(self._config.bev_semantic_frame, dtype=np.int64)
+        for label, (entity_type, layers) in self._config.bev_semantic_classes.items():
+            if entity_type == "polygon":
+                entity_mask = self._compute_map_polygon_mask(map_api, ego_pose, layers)
+            elif entity_type == "linestring":
+                entity_mask = self._compute_map_linestring_mask(map_api, ego_pose, layers)
+            else:
+                entity_mask = self._compute_box_mask(annotations, layers)
+            bev_semantic_map[entity_mask] = label
+
+        return torch.Tensor(bev_semantic_map)
+
+    def _compute_map_polygon_mask(
+        self, map_api: AbstractMap, ego_pose: StateSE2, layers: List[SemanticMapLayer]
+    ) -> npt.NDArray[np.bool_]:
+        """
+        Compute binary mask given a map layer class
+        :param map_api: map interface of nuPlan
+        :param ego_pose: ego pose in global frame
+        :param layers: map layers
+        :return: binary mask as numpy array
+        """
+
+        map_object_dict = map_api.get_proximal_map_objects(
+            point=ego_pose.point, radius=self._config.bev_radius, layers=layers
+        )
+        map_polygon_mask = np.zeros(self._config.bev_semantic_frame[::-1], dtype=np.uint8)
+        for layer in layers:
+            for map_object in map_object_dict[layer]:
+                polygon: Polygon = self._geometry_local_coords(map_object.polygon, ego_pose)
+                exterior = np.array(polygon.exterior.coords).reshape((-1, 1, 2))
+                exterior = self._coords_to_pixel(exterior)
+                cv2.fillPoly(map_polygon_mask, [exterior], color=255)
+        # OpenCV has origin on top-left corner
+        map_polygon_mask = np.rot90(map_polygon_mask)[::-1]
+        return map_polygon_mask > 0
+
+    def _compute_map_linestring_mask(
+        self, map_api: AbstractMap, ego_pose: StateSE2, layers: List[SemanticMapLayer]
+    ) -> npt.NDArray[np.bool_]:
+        """
+        Compute binary of linestring given a map layer class
+        :param map_api: map interface of nuPlan
+        :param ego_pose: ego pose in global frame
+        :param layers: map layers
+        :return: binary mask as numpy array
+        """
+        map_object_dict = map_api.get_proximal_map_objects(
+            point=ego_pose.point, radius=self._config.bev_radius, layers=layers
+        )
+        map_linestring_mask = np.zeros(self._config.bev_semantic_frame[::-1], dtype=np.uint8)
+        for layer in layers:
+            for map_object in map_object_dict[layer]:
+                linestring: LineString = self._geometry_local_coords(map_object.baseline_path.linestring, ego_pose)
+                points = np.array(linestring.coords).reshape((-1, 1, 2))
+                points = self._coords_to_pixel(points)
+                cv2.polylines(map_linestring_mask, [points], isClosed=False, color=255, thickness=2)
+        # OpenCV has origin on top-left corner
+        map_linestring_mask = np.rot90(map_linestring_mask)[::-1]
+        return map_linestring_mask > 0
+
+    def _compute_box_mask(self, annotations: Annotations, layers: TrackedObjectType) -> npt.NDArray[np.bool_]:
+        """
+        Compute binary of bounding boxes in BEV space
+        :param annotations: annotation dataclass
+        :param layers: bounding box labels to include
+        :return: binary mask as numpy array
+        """
+        box_polygon_mask = np.zeros(self._config.bev_semantic_frame[::-1], dtype=np.uint8)
+        for name_value, box_value in zip(annotations.names, annotations.boxes):
+            agent_type = tracked_object_types[name_value]
+            if agent_type in layers:
+                # box_value = (x, y, z, length, width, height, yaw) TODO: add intenum
+                x, y, heading = box_value[0], box_value[1], box_value[-1]
+                box_length, box_width, box_height = box_value[3], box_value[4], box_value[5]
+                agent_box = OrientedBox(StateSE2(x, y, heading), box_length, box_width, box_height)
+                exterior = np.array(agent_box.geometry.exterior.coords).reshape((-1, 1, 2))
+                exterior = self._coords_to_pixel(exterior)
+                cv2.fillPoly(box_polygon_mask, [exterior], color=255)
+        # OpenCV has origin on top-left corner
+        box_polygon_mask = np.rot90(box_polygon_mask)[::-1]
+        return box_polygon_mask > 0
+
+    @staticmethod
+    def _query_map_objects(
+        self, map_api: AbstractMap, ego_pose: StateSE2, layers: List[SemanticMapLayer]
+    ) -> List[MapObject]:
+        """
+        Queries map objects
+        :param map_api: map interface of nuPlan
+        :param ego_pose: ego pose in global frame
+        :param layers: map layers
+        :return: list of map objects
+        """
+
+        # query map api with interesting layers
+        map_object_dict = map_api.get_proximal_map_objects(point=ego_pose.point, radius=self, layers=layers)
+        map_objects: List[MapObject] = []
+        for layer in layers:
+            map_objects += map_object_dict[layer]
+        return map_objects
+
+    @staticmethod
+    def _geometry_local_coords(geometry: Any, origin: StateSE2) -> Any:
+        """
+        Transform shapely geometry in local coordinates of origin.
+        :param geometry: shapely geometry
+        :param origin: pose dataclass
+        :return: shapely geometry
+        """
+
+        a = np.cos(origin.heading)
+        b = np.sin(origin.heading)
+        d = -np.sin(origin.heading)
+        e = np.cos(origin.heading)
+        xoff = -origin.x
+        yoff = -origin.y
+
+        translated_geometry = affinity.affine_transform(geometry, [1, 0, 0, 1, xoff, yoff])
+        rotated_geometry = affinity.affine_transform(translated_geometry, [a, b, d, e, 0, 0])
+
+        return rotated_geometry
+
+    def _coords_to_pixel(self, coords):
+        """
+        Transform local coordinates in pixel indices of BEV map
+        :param coords: _description_
+        :return: _description_
+        """
+
+        # NOTE: remove half in backward direction
+        pixel_center = np.array([[0, self._config.bev_pixel_width / 2.0]])
+        coords_idcs = (coords / self._config.bev_pixel_size) + pixel_center
+
+        return coords_idcs.astype(np.int32)
+
+
+class BoundingBox2DIndex(IntEnum):
+    """Intenum for bounding boxes in TransFuser."""
+
+    _X = 0
+    _Y = 1
+    _HEADING = 2
+    _LENGTH = 3
+    _WIDTH = 4
+
+    @classmethod
+    def size(cls):
+        valid_attributes = [
+            attribute
+            for attribute in dir(cls)
+            if attribute.startswith("_") and not attribute.startswith("__") and not callable(getattr(cls, attribute))
+        ]
+        return len(valid_attributes)
+
+    @classmethod
+    @property
+    def X(cls):
+        return cls._X
+
+    @classmethod
+    @property
+    def Y(cls):
+        return cls._Y
+
+    @classmethod
+    @property
+    def HEADING(cls):
+        return cls._HEADING
+
+    @classmethod
+    @property
+    def LENGTH(cls):
+        return cls._LENGTH
+
+    @classmethod
+    @property
+    def WIDTH(cls):
+        return cls._WIDTH
+
+    @classmethod
+    @property
+    def POINT(cls):
+        # assumes X, Y have subsequent indices
+        return slice(cls._X, cls._Y + 1)
+
+    @classmethod
+    @property
+    def STATE_SE2(cls):
+        # assumes X, Y, HEADING have subsequent indices
+        return slice(cls._X, cls._HEADING + 1)
+</file>
+
+<file path="transfuser_loss.py">
+from typing import Dict
+from scipy.optimize import linear_sum_assignment
+
+import torch
+import torch.nn.functional as F
+
+from navsim.agents.diffusiondrive.transfuser_config import TransfuserConfig
+from navsim.agents.diffusiondrive.transfuser_features import BoundingBox2DIndex
+
+
+def transfuser_loss(
+    targets: Dict[str, torch.Tensor], predictions: Dict[str, torch.Tensor], config: TransfuserConfig
+):
+    """
+    Helper function calculating complete loss of Transfuser
+    :param targets: dictionary of name tensor pairings
+    :param predictions: dictionary of name tensor pairings
+    :param config: global Transfuser config
+    :return: combined loss value
+    """
+    # import ipdb; ipdb.set_trace()
+    if "trajectory_loss" in predictions:
+        trajectory_loss = predictions["trajectory_loss"]
+    else:
+        trajectory_loss = F.l1_loss(predictions["trajectory"], targets["trajectory"])
+    agent_class_loss, agent_box_loss = _agent_loss(targets, predictions, config)
+    bev_semantic_loss = F.cross_entropy(
+        predictions["bev_semantic_map"], targets["bev_semantic_map"].long()
+    )
+    if 'diffusion_loss' in predictions:
+        diffusion_loss = predictions['diffusion_loss']
+    else:
+        diffusion_loss = 0
+    diff_weight = getattr(config, 'diff_loss_weight', 0.0)#新增
+    loss = (
+        config.trajectory_weight * trajectory_loss
+        #+ config.diff_loss_weight * diffusion_loss
+        + diff_weight * diffusion_loss
+        + config.agent_class_weight * agent_class_loss
+        + config.agent_box_weight * agent_box_loss
+        + config.bev_semantic_weight * bev_semantic_loss
+    )
+    loss_dict = {
+        'loss': loss,
+        'trajectory_loss': config.trajectory_weight*trajectory_loss,
+        'diffusion_loss': diff_weight * diffusion_loss,
+        'agent_class_loss': config.agent_class_weight*agent_class_loss,
+        'agent_box_loss': config.agent_box_weight*agent_box_loss,
+        'bev_semantic_loss': config.bev_semantic_weight*bev_semantic_loss
+    }
+    if "trajectory_loss_dict" in predictions:
+        trajectory_loss_dict = predictions["trajectory_loss_dict"]
+        loss_dict.update(trajectory_loss_dict)
+        # 如果有 imf_loss 也可以记录下来方便看
+    if "imf_loss" in predictions:
+        loss_dict["imf_loss"] = predictions["imf_loss"]
+    # import ipdb; ipdb.set_trace()
+    return loss_dict
+
+
+def _agent_loss(
+    targets: Dict[str, torch.Tensor], predictions: Dict[str, torch.Tensor], config: TransfuserConfig
+):
+    """
+    Hungarian matching loss for agent detection
+    :param targets: dictionary of name tensor pairings
+    :param predictions: dictionary of name tensor pairings
+    :param config: global Transfuser config
+    :return: detection loss
+    """
+
+    gt_states, gt_valid = targets["agent_states"], targets["agent_labels"]
+    pred_states, pred_logits = predictions["agent_states"], predictions["agent_labels"]
+
+    if config.latent:
+        rad_to_ego = torch.arctan2(
+            gt_states[..., BoundingBox2DIndex.Y],
+            gt_states[..., BoundingBox2DIndex.X],
+        )
+
+        in_latent_rad_thresh = torch.logical_and(
+            -config.latent_rad_thresh <= rad_to_ego,
+            rad_to_ego <= config.latent_rad_thresh,
+        )
+        gt_valid = torch.logical_and(in_latent_rad_thresh, gt_valid)
+
+    # save constants
+    batch_dim, num_instances = pred_states.shape[:2]
+    num_gt_instances = gt_valid.sum()
+    num_gt_instances = num_gt_instances if num_gt_instances > 0 else num_gt_instances + 1
+
+    ce_cost = _get_ce_cost(gt_valid, pred_logits)
+    l1_cost = _get_l1_cost(gt_states, pred_states, gt_valid)
+
+    cost = config.agent_class_weight * ce_cost + config.agent_box_weight * l1_cost
+    cost = cost.cpu()
+
+    indices = [linear_sum_assignment(c) for i, c in enumerate(cost)]
+    matching = [
+        (torch.as_tensor(i, dtype=torch.int64), torch.as_tensor(j, dtype=torch.int64))
+        for i, j in indices
+    ]
+    idx = _get_src_permutation_idx(matching)
+
+    pred_states_idx = pred_states[idx]
+    gt_states_idx = torch.cat([t[i] for t, (_, i) in zip(gt_states, indices)], dim=0)
+
+    pred_valid_idx = pred_logits[idx]
+    gt_valid_idx = torch.cat([t[i] for t, (_, i) in zip(gt_valid, indices)], dim=0).float()
+
+    l1_loss = F.l1_loss(pred_states_idx, gt_states_idx, reduction="none")
+    l1_loss = l1_loss.sum(-1) * gt_valid_idx
+    l1_loss = l1_loss.view(batch_dim, -1).sum() / num_gt_instances
+
+    ce_loss = F.binary_cross_entropy_with_logits(pred_valid_idx, gt_valid_idx, reduction="none")
+    ce_loss = ce_loss.view(batch_dim, -1).mean()
+
+    return ce_loss, l1_loss
+
+
+@torch.no_grad()
+def _get_ce_cost(gt_valid: torch.Tensor, pred_logits: torch.Tensor) -> torch.Tensor:
+    """
+    Function to calculate cross-entropy cost for cost matrix.
+    :param gt_valid: tensor of binary ground-truth labels
+    :param pred_logits: tensor of predicted logits of neural net
+    :return: bce cost matrix as tensor
+    """
+
+    # NOTE: numerically stable BCE with logits
+    # https://github.com/pytorch/pytorch/blob/c64e006fc399d528bb812ae589789d0365f3daf4/aten/src/ATen/native/Loss.cpp#L214
+    gt_valid_expanded = gt_valid[:, :, None].detach().float()  # (b, n, 1)
+    pred_logits_expanded = pred_logits[:, None, :].detach()  # (b, 1, n)
+
+    max_val = torch.relu(-pred_logits_expanded)
+    helper_term = max_val + torch.log(
+        torch.exp(-max_val) + torch.exp(-pred_logits_expanded - max_val)
+    )
+    ce_cost = (1 - gt_valid_expanded) * pred_logits_expanded + helper_term  # (b, n, n)
+    ce_cost = ce_cost.permute(0, 2, 1)
+
+    return ce_cost
+
+
+@torch.no_grad()
+def _get_l1_cost(
+    gt_states: torch.Tensor, pred_states: torch.Tensor, gt_valid: torch.Tensor
+) -> torch.Tensor:
+    """
+    Function to calculate L1 cost for cost matrix.
+    :param gt_states: tensor of ground-truth bounding boxes
+    :param pred_states: tensor of predicted bounding boxes
+    :param gt_valid: mask of binary ground-truth labels
+    :return: l1 cost matrix as tensor
+    """
+
+    gt_states_expanded = gt_states[:, :, None, :2].detach()  # (b, n, 1, 2)
+    pred_states_expanded = pred_states[:, None, :, :2].detach()  # (b, 1, n, 2)
+    l1_cost = gt_valid[..., None].float() * (gt_states_expanded - pred_states_expanded).abs().sum(
+        dim=-1
+    )
+    l1_cost = l1_cost.permute(0, 2, 1)
+    return l1_cost
+
+
+def _get_src_permutation_idx(indices):
+    """
+    Helper function to align indices after matching
+    :param indices: matched indices
+    :return: permuted indices
+    """
+    # permute predictions following indices
+    batch_idx = torch.cat([torch.full_like(src, i) for i, (src, _) in enumerate(indices)])
+    src_idx = torch.cat([src for (src, _) in indices])
+    return batch_idx, src_idx
+</file>
+
+<file path="transfuser_model_v2.py">
+from typing import Dict, List, Optional, Union, Any
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import copy
+from navsim.agents.diffusiondrive.transfuser_config import TransfuserConfig
+from navsim.agents.diffusiondrive.transfuser_backbone import TransfuserBackbone
+from navsim.agents.diffusiondrive.transfuser_features import BoundingBox2DIndex
+from navsim.common.enums import StateSE2Index
+from diffusers.schedulers import DDIMScheduler
+from navsim.agents.diffusiondrive.modules.conditional_unet1d import ConditionalUnet1D, SinusoidalPosEmb
+from navsim.agents.diffusiondrive.modules.blocks import linear_relu_ln, bias_init_with_prob, gen_sineembed_for_position, GridSampleCrossBEVAttention
+from navsim.agents.diffusiondrive.modules.multimodal_loss import LossComputer
+from torch.nn import TransformerDecoder, TransformerDecoderLayer
+
+class V2TransfuserModel(nn.Module):
+    """Torch module for Transfuser."""
+
+    def __init__(self, config: TransfuserConfig):
+        """
+        Initializes TransFuser torch module.
+        """
+        super().__init__()
+        # 定义 Transformer 输出查询（Query）的切分方式。
+        # 1 代表轨迹查询（Trajectory Query），num_bounding_boxes 代表障碍物查询（Agent Query）
+        self._query_splits = [
+            1,
+            config.num_bounding_boxes,
+        ]
+
+        self._config = config
+        # 初始化视觉骨干网络（处理 Camera + LiDAR）
+        self._backbone = TransfuserBackbone(config)
+        # 定义 Key/Value 的 Embedding，用于将 BEV 特征和 Ego 状态融合
+        # 8**2 (64) 是 BEV 降采样后的空间 token 数，+1 是为了给 Ego 状态留位置
+        self._keyval_embedding = nn.Embedding(8**2 + 1, config.tf_d_model)
+        self._query_embedding = nn.Embedding(sum(self._query_splits), config.tf_d_model)
+
+        self._bev_downscale = nn.Conv2d(512, config.tf_d_model, kernel_size=1)
+        self._status_encoding = nn.Linear(4 + 2 + 2, config.tf_d_model)
+
+        self._bev_semantic_head = nn.Sequential(
+            nn.Conv2d(config.bev_features_channels, config.bev_features_channels, kernel_size=(3, 3), stride=1, padding=(1, 1), bias=True),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(config.bev_features_channels, config.num_bev_classes, kernel_size=(1, 1), stride=1, padding=0, bias=True),
+            nn.Upsample(size=(config.lidar_resolution_height // 2, config.lidar_resolution_width), mode="bilinear", align_corners=False),
+        )
+
+        tf_decoder_layer = nn.TransformerDecoderLayer(
+            d_model=config.tf_d_model,
+            nhead=config.tf_num_head,
+            dim_feedforward=config.tf_d_ffn,
+            dropout=config.tf_dropout,
+            batch_first=True,
+        )
+
+        self._tf_decoder = nn.TransformerDecoder(tf_decoder_layer, config.tf_num_layers)
+        self._agent_head = AgentHead(num_agents=config.num_bounding_boxes, d_ffn=config.tf_d_ffn, d_model=config.tf_d_model)
+
+        self._trajectory_head = TrajectoryHead(
+            num_poses=config.trajectory_sampling.num_poses,
+            d_ffn=config.tf_d_ffn,
+            d_model=config.tf_d_model,
+            plan_anchor_path=config.plan_anchor_path,
+            config=config,
+        )
+        self.bev_proj = nn.Sequential(*linear_relu_ln(256, 1, 1, 320))
+
+    def forward(self, features: Dict[str, torch.Tensor], targets: Dict[str, torch.Tensor] = None) -> Dict[str, torch.Tensor]:
+        camera_feature: torch.Tensor = features["camera_feature"]
+        lidar_feature: torch.Tensor = features["lidar_feature"]
+        status_feature: torch.Tensor = features["status_feature"]
+
+        batch_size = status_feature.shape[0]
+
+        bev_feature_upscale, bev_feature, _ = self._backbone(camera_feature, lidar_feature)
+        cross_bev_feature = bev_feature_upscale
+        bev_spatial_shape = bev_feature_upscale.shape[2:]
+        concat_cross_bev_shape = bev_feature.shape[2:]
+        bev_feature = self._bev_downscale(bev_feature).flatten(-2, -1).permute(0, 2, 1)
+        status_encoding = self._status_encoding(status_feature)
+
+        keyval = torch.concatenate([bev_feature, status_encoding[:, None]], dim=1)
+        keyval += self._keyval_embedding.weight[None, ...]
+
+        concat_cross_bev = keyval[:, :-1].permute(0, 2, 1).contiguous().view(batch_size, -1, concat_cross_bev_shape[0], concat_cross_bev_shape[1])
+        concat_cross_bev = F.interpolate(concat_cross_bev, size=bev_spatial_shape, mode='bilinear', align_corners=False)
+        cross_bev_feature = torch.cat([concat_cross_bev, cross_bev_feature], dim=1)
+
+        cross_bev_feature = self.bev_proj(cross_bev_feature.flatten(-2, -1).permute(0, 2, 1))
+        cross_bev_feature = cross_bev_feature.permute(0, 2, 1).contiguous().view(batch_size, -1, bev_spatial_shape[0], bev_spatial_shape[1])
+        query = self._query_embedding.weight[None, ...].repeat(batch_size, 1, 1)
+        query_out = self._tf_decoder(query, keyval)
+
+        bev_semantic_map = self._bev_semantic_head(bev_feature_upscale)
+        trajectory_query, agents_query = query_out.split(self._query_splits, dim=1)
+
+        output: Dict[str, torch.Tensor] = {"bev_semantic_map": bev_semantic_map}
+
+        trajectory = self._trajectory_head(trajectory_query, agents_query, cross_bev_feature, bev_spatial_shape, status_encoding[:, None], targets=targets, global_img=None)
+        output.update(trajectory)
+
+        agents = self._agent_head(agents_query)
+        output.update(agents)
+
+        return output
+
+
+class AgentHead(nn.Module):
+    def __init__(self, num_agents: int, d_ffn: int, d_model: int):
+        super(AgentHead, self).__init__()
+        self._num_objects = num_agents
+        self._d_model = d_model
+        self._d_ffn = d_ffn
+        self._mlp_states = nn.Sequential(nn.Linear(self._d_model, self._d_ffn), nn.ReLU(), nn.Linear(self._d_ffn, BoundingBox2DIndex.size()))
+        self._mlp_label = nn.Sequential(nn.Linear(self._d_model, 1))
+
+    def forward(self, agent_queries) -> Dict[str, torch.Tensor]:
+        agent_states = self._mlp_states(agent_queries)
+        agent_states[..., BoundingBox2DIndex.POINT] = agent_states[..., BoundingBox2DIndex.POINT].tanh() * 32
+        agent_states[..., BoundingBox2DIndex.HEADING] = agent_states[..., BoundingBox2DIndex.HEADING].tanh() * np.pi
+        agent_labels = self._mlp_label(agent_queries).squeeze(dim=-1)
+        return {"agent_states": agent_states, "agent_labels": agent_labels}
+
+
+class DiffMotionPlanningRefinementModule(nn.Module):
+    def __init__(self, embed_dims=256, ego_fut_ts=8, ego_fut_mode=20, if_zeroinit_reg=True):
+        super(DiffMotionPlanningRefinementModule, self).__init__()
+        self.embed_dims = embed_dims
+        self.ego_fut_ts = ego_fut_ts
+        self.ego_fut_mode = ego_fut_mode
+        self.plan_cls_branch = nn.Sequential(*linear_relu_ln(embed_dims, 1, 2), nn.Linear(embed_dims, 1))
+        self.plan_reg_branch = nn.Sequential(nn.Linear(embed_dims, embed_dims), nn.ReLU(), nn.Linear(embed_dims, embed_dims), nn.ReLU(), nn.Linear(embed_dims, ego_fut_ts * 3))
+        self.if_zeroinit_reg = False
+        self.init_weight()
+
+    def init_weight(self):
+        if self.if_zeroinit_reg:
+            nn.init.constant_(self.plan_reg_branch[-1].weight, 0)
+            nn.init.constant_(self.plan_reg_branch[-1].bias, 0)
+        bias_init = bias_init_with_prob(0.01)
+        nn.init.constant_(self.plan_cls_branch[-1].bias, bias_init)
+
+    def forward(self, traj_feature):
+        bs, ego_fut_mode, _ = traj_feature.shape
+        traj_feature = traj_feature.view(bs, ego_fut_mode, -1)
+        plan_cls = self.plan_cls_branch(traj_feature).squeeze(-1)
+        traj_delta = self.plan_reg_branch(traj_feature)
+        plan_reg = traj_delta.reshape(bs, ego_fut_mode, self.ego_fut_ts, 3)
+        return plan_reg, plan_cls
+
+
+class ModulationLayer(nn.Module):
+    def __init__(self, embed_dims: int, condition_dims: int):
+        super(ModulationLayer, self).__init__()
+        self.if_zeroinit_scale = False
+        self.embed_dims = embed_dims
+        self.scale_shift_mlp = nn.Sequential(nn.Mish(), nn.Linear(condition_dims, embed_dims * 2))
+        self.init_weight()
+
+    def init_weight(self):
+        if self.if_zeroinit_scale:
+            nn.init.constant_(self.scale_shift_mlp[-1].weight, 0)
+            nn.init.constant_(self.scale_shift_mlp[-1].bias, 0)
+
+    def forward(self, traj_feature, time_embed, global_cond=None, global_img=None):
+        if global_cond is not None:
+            global_feature = torch.cat([global_cond, time_embed], axis=-1)
+        else:
+            global_feature = time_embed
+        if global_img is not None:
+            global_img = global_img.flatten(2, 3).permute(0, 2, 1).contiguous()
+            global_feature = torch.cat([global_img, global_feature], axis=-1)
+        scale_shift = self.scale_shift_mlp(global_feature)
+        scale, shift = scale_shift.chunk(2, dim=-1)
+        traj_feature = traj_feature * (1 + scale) + shift
+        return traj_feature
+
+
+class CustomTransformerDecoderLayer(nn.Module):
+    def __init__(self, num_poses, d_model, d_ffn, config):
+        super().__init__()
+        self.dropout = nn.Dropout(0.1)
+        self.dropout1 = nn.Dropout(0.1)
+        self.cross_bev_attention = GridSampleCrossBEVAttention(config.tf_d_model, config.tf_num_head, num_points=num_poses, config=config, in_bev_dims=256)
+        self.cross_agent_attention = nn.MultiheadAttention(config.tf_d_model, config.tf_num_head, dropout=config.tf_dropout, batch_first=True)
+        self.cross_ego_attention = nn.MultiheadAttention(config.tf_d_model, config.tf_num_head, dropout=config.tf_dropout, batch_first=True)
+        self.ffn = nn.Sequential(nn.Linear(config.tf_d_model, config.tf_d_ffn), nn.ReLU(), nn.Linear(config.tf_d_ffn, config.tf_d_model))
+        self.norm1 = nn.LayerNorm(config.tf_d_model)
+        self.norm2 = nn.LayerNorm(config.tf_d_model)
+        self.norm3 = nn.LayerNorm(config.tf_d_model)
+        
+        # NOTE: Using d_model as condition_dims to receive MLP output
+        self.time_modulation = ModulationLayer(config.tf_d_model, config.tf_d_model)
+        self.task_decoder = DiffMotionPlanningRefinementModule(embed_dims=config.tf_d_model, ego_fut_ts=num_poses, ego_fut_mode=20)
+
+    def forward(self, traj_feature, noisy_traj_points, bev_feature, bev_spatial_shape, agents_query, ego_query, time_embed, status_encoding, global_img=None):
+        traj_feature = self.cross_bev_attention(traj_feature, noisy_traj_points, bev_feature, bev_spatial_shape)
+        traj_feature = traj_feature + self.dropout(self.cross_agent_attention(traj_feature, agents_query, agents_query)[0])
+        traj_feature = self.norm1(traj_feature)
+        traj_feature = traj_feature + self.dropout1(self.cross_ego_attention(traj_feature, ego_query, ego_query)[0])
+        traj_feature = self.norm2(traj_feature)
+        traj_feature = self.norm3(self.ffn(traj_feature))
+        
+        traj_feature = self.time_modulation(traj_feature, time_embed, global_cond=None, global_img=global_img)
+        poses_reg, poses_cls = self.task_decoder(traj_feature)
+        
+        
+        poses_reg = poses_reg + noisy_traj_points
+        
+        return poses_reg, poses_cls
+
+
+def _get_clones(module, N):
+    return nn.ModuleList([copy.deepcopy(module) for i in range(N)])
+
+
+class CustomTransformerDecoder(nn.Module):
+    def __init__(self, decoder_layer, num_layers, norm=None):
+        super().__init__()
+        torch._C._log_api_usage_once(f"torch.nn.modules.{self.__class__.__name__}")
+        self.layers = _get_clones(decoder_layer, num_layers)
+        self.num_layers = num_layers
+
+    def forward(self, traj_feature, noisy_traj_points, bev_feature, bev_spatial_shape, agents_query, ego_query, time_embed, status_encoding, global_img=None):
+        poses_reg_list = []
+        poses_cls_list = []
+        # Initialize inputs
+        traj_points = noisy_traj_points
+        
+        for mod in self.layers:
+            poses_reg, poses_cls = mod(traj_feature, traj_points, bev_feature, bev_spatial_shape, agents_query, ego_query, time_embed, status_encoding, global_img)
+            poses_reg_list.append(poses_reg)
+            poses_cls_list.append(poses_cls)
+            # [CRITICAL FIX]: Clone the full 3D tensor to keep dimensions consistent for next layer
+            traj_points = poses_reg.clone().detach()
+            
+        return poses_reg_list, poses_cls_list
+
+
+class TrajectoryHead(nn.Module):
+    """Trajectory prediction head with Improved Mean Flow (iMF) support."""
+
+    def __init__(self, num_poses: int, d_ffn: int, d_model: int, plan_anchor_path: str, config: TransfuserConfig):
+        # ... 初始化参数 ...
+        super(TrajectoryHead, self).__init__()
+        self._config = config
+        self._num_poses = num_poses
+        self._d_model = d_model
+        self._d_ffn = d_ffn
+        self.ego_fut_mode = 20
+
+        self.diffusion_scheduler = DDIMScheduler(num_train_timesteps=1000, beta_schedule="scaled_linear", prediction_type="sample")#用于原来的DDIM
+        # 加载 K-Means 聚类的 Anchors (20条典型轨迹)
+        plan_anchor = np.load(plan_anchor_path)
+        self.plan_anchor = nn.Parameter(torch.tensor(plan_anchor, dtype=torch.float32), requires_grad=False)
+        #MLP：把锚点的几何信息（坐标经过正弦位置编码后）映射为高维特征向量 (d_model 维度
+        self.plan_anchor_encoder = nn.Sequential(*linear_relu_ln(d_model, 1, 1, 512), nn.Linear(d_model, d_model))
+        #初始化正弦位置编码模块，用于把时间标量t转换成一个向量
+        self.sinusoidal_emb = SinusoidalPosEmb(d_model)
+        use_imf = getattr(config, 'use_imf', False)#打开improved mean flow
+        #这里乘2是因为论文指出，iMF 的预测不仅依赖当前时间t，还依赖参考时间r，要把t的 embedding和r的embedding Concat起来喂给网络
+        time_input_dim = d_model * 2 if use_imf else d_model
+        #时间特征提取器，接收上面准备好的时间输入，将其映射为最终的时间特征向量
+        self.time_mlp = nn.Sequential(nn.Linear(time_input_dim, d_model * 4), nn.Mish(), nn.Linear(d_model * 4, d_model))
+        #单层解码器，包含Cross-Attention（与 BEV、障碍物、自车交互）
+        diff_decoder_layer = CustomTransformerDecoderLayer(num_poses=num_poses, d_model=d_model, d_ffn=d_ffn, config=config)
+        #将单层解码器复制并堆叠 2 层，与论文中的级联编码器对应
+        self.diff_decoder = CustomTransformerDecoder(diff_decoder_layer, 2)
+        #初始化损失计算工具
+        self.loss_computer = LossComputer(config)
+    #归一化函数
+    def norm_odo(self, odo_info_fut):
+        odo_info_fut_x = odo_info_fut[..., 0:1]
+        odo_info_fut_y = odo_info_fut[..., 1:2]
+        odo_info_fut_head = odo_info_fut[..., 2:3]
+        odo_info_fut_x = 2 * (odo_info_fut_x + 1.2) / 56.9 - 1
+        odo_info_fut_y = 2 * (odo_info_fut_y + 20) / 46 - 1
+        odo_info_fut_head = 2 * (odo_info_fut_head + 2) / 3.9 - 1
+        return torch.cat([odo_info_fut_x, odo_info_fut_y, odo_info_fut_head], dim=-1)
+    #反归一化
+    def denorm_odo(self, odo_info_fut):
+        odo_info_fut_x = odo_info_fut[..., 0:1]
+        odo_info_fut_y = odo_info_fut[..., 1:2]
+        odo_info_fut_head = odo_info_fut[..., 2:3]
+        odo_info_fut_x = (odo_info_fut_x + 1) / 2 * 56.9 - 1.2
+        odo_info_fut_y = (odo_info_fut_y + 1) / 2 * 46 - 20
+        odo_info_fut_head = (odo_info_fut_head + 1) / 2 * 3.9 - 2
+        return torch.cat([odo_info_fut_x, odo_info_fut_y, odo_info_fut_head], dim=-1)
+    
+    def get_time_embed(self, t, r=None):#时间嵌入
+        t_emb = self.sinusoidal_emb(t)#将标量时间t转换为高维向量，形状为(Batch_Size, d_model)
+        use_imf = getattr(self._config, 'use_imf', False)
+        if use_imf and r is not None:
+            r_emb = self.sinusoidal_emb(r)#同样对参考时间 r 进行正弦位置编码，形状也是 (Batch_Size, d_model)
+            combined = torch.cat([t_emb, r_emb], dim=-1)#将当前时间嵌入t_emb和参考时间嵌入r_emb在特征维度上拼接
+        else:
+            combined = t_emb
+        return self.time_mlp(combined).unsqueeze(1)#MLP，将拼接后的宽向量融合并压缩回统一的特征维度，提取出高层的时间语义特征
+
+    def predict_u(self, z, t, r, ego_query, agents_query, bev_feature, bev_spatial_shape, status_encoding, global_img):
+        bs = z.shape[0]#batch size
+        ego_fut_mode = z.shape[1]#未来的轨迹模态数，对应 20 个 Anchor
+        traj_pos_embed = gen_sineembed_for_position(z, hidden_dim=64).flatten(-2)#正弦位置编码函数，将物理坐标 z (BS, 20, 8, 3) 映射到高维特征空间，输入是低维坐标，输出是形状为 (BS, 20, 8, 64) 的张量，将一条轨迹（8个点）的所有几何信息压缩成一个特征向量，作为 Transformer 的 Query 输入
+        #将上面生成的几何位置嵌入 traj_pos_embed 进一步映射到模型的隐藏层维度 d_model
+        traj_feature = self.plan_anchor_encoder(traj_pos_embed).view(bs, ego_fut_mode, -1)
+        time_embed = self.get_time_embed(t, r)#传入当前时间 t 和参考时间 r，返回形状为 (BS, 1, d_model) 的时间特征向量
+        #Transformer Decoder：输入traj_feature z bev_feature time_embed，输出poses_reg_list包含了每一层解码器的预测结果
+        poses_reg_list, poses_cls_list = self.diff_decoder(traj_feature, z, bev_feature, bev_spatial_shape, agents_query, ego_query, time_embed, status_encoding, global_img)
+        #取列表的最后一个元素，即 最后一层解码器的输出，即轨迹的更新量（位置），形状 (BS, 20, 8, 3)
+        return poses_reg_list[-1], poses_cls_list[-1]
+    
+    def compute_jvp(self, z, t, r, v, other_inputs):
+        #z: 当前的轨迹状态，形状 (BS, 20, 8, 3)；t: 当前时间步；r: 参考时间步；v: 瞬时速度
+        #other_inputs = (ego_query, agents_query, bev_feature, bev_spatial_shape, status_encoding, global_img)
+        epsilon = 1e-2#epsilon: 一个极小的变化量。有限差分公式：f'(x)=f(x+epsilon)/epsilon 
+        u_base_physical, _ = self.predict_u(z, t, r, *other_inputs)#在当前状态 $(z, t，r，*other_inputs)下，网络预测的物理坐标
+        u_base_norm = self.norm_odo(u_base_physical)#归一化
+        #微扰
+        z_perturbed_norm = z + epsilon * v#这里得到的是z过了epsilon的时间变化量后的新的位置
+        z_perturbed_physical = self.denorm_odo(z_perturbed_norm)#反归一化
+        t_perturbed = t + epsilon#总时间
+        
+        u_perturbed_physical, _ = self.predict_u(z_perturbed_physical, t_perturbed, r, *other_inputs)#将上述值输入网络，得到新的预测u
+        u_perturbed_norm = self.norm_odo(u_perturbed_physical)#归一化
+        
+        u_vel_base_norm = u_base_norm - z#这里可以理解为，没有微扰的速度变化量
+        u_vel_perturbed_norm = u_perturbed_norm - z_perturbed_norm#经过微扰后的速度变化量
+        
+        jvp_approx = (u_vel_perturbed_norm - u_vel_base_norm) / epsilon#用有限差分公式近似计算JVP
+        return jvp_approx
+
+    def forward(self, ego_query, agents_query, bev_feature, bev_spatial_shape, status_encoding, targets=None, global_img=None) -> Dict[str, torch.Tensor]:
+        use_imf = getattr(self._config, 'use_imf', False)
+        if self.training:
+            if use_imf:
+                return self.forward_train_imf(ego_query, agents_query, bev_feature, bev_spatial_shape, status_encoding, targets, global_img)
+            else:
+                return self.forward_train_legacy(ego_query, agents_query, bev_feature, bev_spatial_shape, status_encoding, targets, global_img)
+        else:
+            if use_imf:
+                return self.forward_test_imf(ego_query, agents_query, bev_feature, bev_spatial_shape, status_encoding, global_img)
+            else:
+                return self.forward_test_legacy(ego_query, agents_query, bev_feature, bev_spatial_shape, status_encoding, global_img)
+
+    def forward_train_imf(self, ego_query, agents_query, bev_feature, bev_spatial_shape, status_encoding, targets=None, global_img=None):
+        bs = ego_query.shape[0]
+        device = ego_query.device
+    # 1. 数据准备
+        target_traj = targets["trajectory"].float() # 从数据集中读取grondtruth trajectory，8个点，x，y，heading(BS, 8, 3)
+        x_gt = self.norm_odo(target_traj)   # 归一化，作为flow的目标终点(BS, 8, 3)
+        #计算GT trajectory与 20 个 Anchor 的 L2 距离；unsqueeze(1)：增加一个维度，利用pytorch的broadcasting机制，将1条GT trajectory与20个anchor计算
+        dist = torch.linalg.norm(target_traj.unsqueeze(1)[..., :2] - self.plan_anchor[..., :2], dim=-1).mean(dim=-1)
+        best_mode_idx = torch.argmin(dist, dim=-1) #沿着最后一个维度，找距离最小值
+        x_gt_expanded = x_gt.unsqueeze(1).repeat(1, self.ego_fut_mode, 1, 1) # 将 GT 复制 20 份，匹配模型的输出维度 (BS, 20, 8, 3)
+        #将噪声e的形状与 x_gt_expanded 一致
+        e_expanded = torch.randn_like(x_gt_expanded) 
+
+    # 2. Flow Matching 插值 (z_t)
+        t = torch.rand((bs,), device=device)#在[0, 1]随机采样当前时间t
+        r = torch.rand((bs,), device=device)#在[0, 1]随机采样参考时间r
+        t_expanded = t.view(bs, 1, 1, 1)#对齐形状
+    
+        # 构建输入给网络的噪声图 z_t
+        z_t = (1 - t_expanded) * x_gt_expanded + t_expanded * e_expanded#在训练阶段，轨迹在真值与噪声之间做线性插值
+        z_t_denorm = self.denorm_odo(z_t) #反归一化
+
+        other_inputs = (ego_query, agents_query, bev_feature, bev_spatial_shape, status_encoding, global_img)
+    
+    # 3. 网络预测 u 和 v
+        #输入带噪轨迹，t，r，感知特征 输出预测的u（位置）和分类分数cls_pred
+        u_pred_pos_physical, cls_pred = self.predict_u(z_t_denorm, t, r, *other_inputs)
+        #归一化
+        u_pred_pos_norm = self.norm_odo(u_pred_pos_physical)
+        #计算u（速度）
+        u_pred_vel_norm = u_pred_pos_norm - z_t
+
+    # 4. 计算 v
+        if getattr(self._config, 'imf_boundary_condition', True):
+            #计算瞬时速度v
+            v_pred_pos_physical, _ = self.predict_u(z_t_denorm, t, t, *other_inputs)
+            #归一化
+            v_pred_pos_norm = self.norm_odo(v_pred_pos_physical)
+            #用位置(t,t) - 位置(t)
+            v_pred_vel_norm = (v_pred_pos_norm - z_t).detach()
+        else:
+            v_pred_vel_norm = u_pred_vel_norm.detach()
+
+    # 5. 计算 JVP
+        with torch.no_grad():
+            jvp_val = self.compute_jvp(z_t, t, r, v_pred_vel_norm, other_inputs)
+            jvp_val = torch.clamp(jvp_val, min=-5.0, max=5.0)
+
+    # 6. iMF Loss 计算
+        t_r_diff = (t - r).view(bs, 1, 1, 1)#将t - r的维度控制一致
+        #公式: V = u + (t - r) * JVP
+        V_theta = u_pred_vel_norm + t_r_diff * jvp_val
+        #构造真实速度，真实速度 = 终点(e) - 起点(x_gt)
+        target_v_norm = e_expanded - x_gt_expanded
+    
+    # 7. 构建 gather 索引: (BS, 1, 8, 3)
+        #准备索引张量
+        best_mode_idx_gather = best_mode_idx.view(bs, 1, 1, 1).repeat(1, 1, 8, 3)
+    
+        #提取预测值和目标值中对应的 Best Mode
+        V_theta_best = torch.gather(V_theta, 1, best_mode_idx_gather).squeeze(1)       # (BS, 8, 3)
+        target_v_norm_best = torch.gather(target_v_norm, 1, best_mode_idx_gather).squeeze(1) # (BS, 8, 3)
+
+    # 8. 计算 Loss (包含 x, y 和 heading)
+        imf_loss = F.l1_loss(V_theta_best, target_v_norm_best)
+
+    # 9. 分类 Loss
+        #构建分类标签
+        target_classes_onehot = torch.zeros_like(cls_pred)
+        target_classes_onehot.scatter_(1, best_mode_idx.unsqueeze(1), 1)
+        #计算BCE Loss
+        loss_cls = self._config.trajectory_cls_weight * F.binary_cross_entropy_with_logits(cls_pred, target_classes_onehot)
+
+    # 10. 组合 Loss
+        imf_loss_weight = getattr(self._config, 'imf_loss_weight', 20.0)
+        traj_weight = self._config.trajectory_weight
+        weighted_imf = imf_loss * imf_loss_weight
+        combined_loss = weighted_imf + loss_cls
+    
+        loss_dict = {
+            "trajectory": u_pred_pos_physical, 
+            "trajectory_loss": combined_loss,
+            "imf_loss": imf_loss,
+            "loss_cls": loss_cls
+        }
+        return loss_dict
+
+    def forward_test_imf(self, ego_query, agents_query, bev_feature, bev_spatial_shape, status_encoding, global_img):
+        bs = ego_query.shape[0]
+        device = ego_query.device
+        
+    # 1. 准备初始噪声 z1 (t=1)
+        #扩展 Anchor 维度以匹配 Batch Size
+        plan_anchor = self.plan_anchor.unsqueeze(0).repeat(bs, 1, 1, 1)
+        #补齐 Heading 维度，因为 Anchor 只有 x, y
+        zeros_heading = torch.zeros_like(plan_anchor[..., 0:1])
+        plan_anchor_3d = torch.cat([plan_anchor, zeros_heading], dim=-1)
+        
+        # 生成标准化空间下的噪声
+        z1_physical = plan_anchor_3d.clone() # 物理空间的起点 (Anchor)
+        z1_norm = self.norm_odo(z1_physical)
+        
+    # 2. 准备时间 t=1 和 r=0
+        t = torch.ones((bs,), device=device)#当前时间 = 1
+        r = torch.zeros((bs,), device=device)# 参考时间 = 0 
+        other_inputs = (ego_query, agents_query, bev_feature, bev_spatial_shape, status_encoding, global_img)
+        
+    # 3. 网络预测 u和分类分数cls
+        u_pred_norm, cls_pred = self.predict_u(z1_norm, t, r, *other_inputs)
+        u_pred_physical = self.denorm_odo(u_pred_norm)
+        
+    # 4. 反解 x_pred
+        x_pred_full = z1_physical + u_pred_physical
+        best_traj = x_pred_full
+
+    # 5. 选择概率最高的 Mode
+        mode_idx = cls_pred.argmax(dim=-1)
+        mode_idx = mode_idx[..., None, None, None].repeat(1, 1, self._num_poses, 3)
+        
+    # 6. 从 20 条预测轨迹中，选出那条 Best Trajectory
+        best_reg = torch.gather(best_traj, 1, mode_idx).squeeze(1)
+        
+        return {"trajectory": best_reg}
+
+    # --- Legacy Methods (Original DDIM) ---
+    def forward_train_legacy(self, ego_query, agents_query, bev_feature, bev_spatial_shape, status_encoding, targets=None, global_img=None):
+        bs = ego_query.shape[0]
+        device = ego_query.device
+        plan_anchor = self.plan_anchor.unsqueeze(0).repeat(bs, 1, 1, 1)
+        odo_info_fut = self.norm_odo(plan_anchor)
+        timesteps = torch.randint(0, 50, (bs,), device=device)
+        noise = torch.randn(odo_info_fut.shape, device=device)
+        noisy_traj_points = self.diffusion_scheduler.add_noise(original_samples=odo_info_fut, noise=noise, timesteps=timesteps).float()
+        noisy_traj_points = torch.clamp(noisy_traj_points, min=-1, max=1)
+        noisy_traj_points = self.denorm_odo(noisy_traj_points)
+
+        ego_fut_mode = noisy_traj_points.shape[1]
+        traj_pos_embed = gen_sineembed_for_position(noisy_traj_points, hidden_dim=64).flatten(-2)
+        traj_feature = self.plan_anchor_encoder(traj_pos_embed).view(bs, ego_fut_mode, -1)
+        
+        t_emb = self.sinusoidal_emb(timesteps)
+        time_embed = self.time_mlp(t_emb).view(bs, 1, -1)
+
+        poses_reg_list, poses_cls_list = self.diff_decoder(traj_feature, noisy_traj_points, bev_feature, bev_spatial_shape, agents_query, ego_query, time_embed, status_encoding, global_img)
+
+        trajectory_loss_dict = {}
+        ret_traj_loss = 0
+        for idx, (poses_reg, poses_cls) in enumerate(zip(poses_reg_list, poses_cls_list)):
+            trajectory_loss = self.loss_computer(poses_reg, poses_cls, targets, plan_anchor)
+            trajectory_loss_dict[f"trajectory_loss_{idx}"] = trajectory_loss
+            ret_traj_loss += trajectory_loss
+
+        mode_idx = poses_cls_list[-1].argmax(dim=-1)
+        mode_idx = mode_idx[..., None, None, None].repeat(1, 1, self._num_poses, 3)
+        best_reg = torch.gather(poses_reg_list[-1], 1, mode_idx).squeeze(1)
+        return {"trajectory": best_reg, "trajectory_loss": ret_traj_loss, "trajectory_loss_dict": trajectory_loss_dict}
+
+    def forward_test_legacy(self, ego_query, agents_query, bev_feature, bev_spatial_shape, status_encoding, global_img):
+        step_num = 2
+        bs = ego_query.shape[0]
+        device = ego_query.device
+        self.diffusion_scheduler.set_timesteps(1000, device)
+        step_ratio = 20 / step_num
+        roll_timesteps = (np.arange(0, step_num) * step_ratio).round()[::-1].copy().astype(np.int64)
+        roll_timesteps = torch.from_numpy(roll_timesteps).to(device)
+
+        plan_anchor = self.plan_anchor.unsqueeze(0).repeat(bs, 1, 1, 1)
+        img = self.norm_odo(plan_anchor)
+        noise = torch.randn(img.shape, device=device)
+        trunc_timesteps = torch.ones((bs,), device=device, dtype=torch.long) * 8
+        img = self.diffusion_scheduler.add_noise(original_samples=img, noise=noise, timesteps=trunc_timesteps)
+        ego_fut_mode = img.shape[1]
+        
+        for k in roll_timesteps[:]:
+            x_boxes = torch.clamp(img, min=-1, max=1)
+            noisy_traj_points = self.denorm_odo(x_boxes)
+            traj_pos_embed = gen_sineembed_for_position(noisy_traj_points, hidden_dim=64).flatten(-2)
+            traj_feature = self.plan_anchor_encoder(traj_pos_embed).view(bs, ego_fut_mode, -1)
+            timesteps = k
+            if not torch.is_tensor(timesteps):
+                timesteps = torch.tensor([timesteps], dtype=torch.long, device=img.device)
+            elif torch.is_tensor(timesteps) and len(timesteps.shape) == 0:
+                timesteps = timesteps[None].to(img.device)
+            timesteps = timesteps.expand(img.shape[0])
+            t_emb = self.sinusoidal_emb(timesteps)
+            time_embed = self.time_mlp(t_emb).view(bs, 1, -1)
+            poses_reg_list, poses_cls_list = self.diff_decoder(traj_feature, noisy_traj_points, bev_feature, bev_spatial_shape, agents_query, ego_query, time_embed, status_encoding, global_img)
+            poses_reg = poses_reg_list[-1]
+            poses_cls = poses_cls_list[-1]
+            x_start = poses_reg[..., :2]
+            x_start = self.norm_odo(x_start)
+            img = self.diffusion_scheduler.step(model_output=x_start, timestep=k, sample=img).prev_sample
+            
+        mode_idx = poses_cls.argmax(dim=-1)
+        mode_idx = mode_idx[..., None, None, None].repeat(1, 1, self._num_poses, 3)
+        best_reg = torch.gather(poses_reg, 1, mode_idx).squeeze(1)
+        return {"trajectory": best_reg}
+</file>
+
+</files>

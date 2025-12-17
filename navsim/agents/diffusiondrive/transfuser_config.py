@@ -15,8 +15,8 @@ class TransfuserConfig:
 
     image_architecture: str = "resnet34"
     lidar_architecture: str = "resnet34"
-    bkb_path: str = "/home/users/bencheng.liao/.cache/huggingface/hub/checkpoints/resnet34.a1_in1k/pytorch_model.bin"
-    plan_anchor_path: str = "/home/users/bencheng.liao/PlanWrapper/playground/visualization/kmeans_navsim_traj_20.npy"
+    bkb_path: str = "/home16T/lq/code/DiffusionDrive/pytorch_model.bin"
+    plan_anchor_path: str = "/home16T/lq/code/DiffusionDrive/kmeans_navsim_traj_20.npy"
 
     latent: bool = False
     latent_rad_thresh: float = 4 * np.pi / 9
@@ -73,19 +73,20 @@ class TransfuserConfig:
     tf_d_ffn: int = 1024
     tf_num_layers: int = 3
     tf_num_head: int = 8
-    tf_dropout: float = 0.0
+    tf_dropout: float = 0.3
 
     # detection
     num_bounding_boxes: int = 30
 
     # loss weights
-    trajectory_weight: float = 12.0
-    trajectory_cls_weight: float = 10.0
+    trajectory_weight: float = 1.0  #12.0
+    trajectory_cls_weight: float = 2.0
     trajectory_reg_weight: float = 8.0
-    diff_loss_weight: float = 20.0
-    agent_class_weight: float = 10.0
+    
+    imf_loss_weight: float = 10.0#新增
+    agent_class_weight: float = 2.0
     agent_box_weight: float = 1.0
-    bev_semantic_weight: float = 14.0
+    bev_semantic_weight: float = 5.0
     use_ema: bool = False
     # BEV mapping
     bev_semantic_classes = {
@@ -116,7 +117,7 @@ class TransfuserConfig:
 
 
     # optmizer
-    weight_decay: float = 1e-4
+    weight_decay: float = 1e-2 #1e-4
     lr_steps = [70]
     optimizer_type = "AdamW"
     scheduler_type = "MultiStepLR"
@@ -138,6 +139,9 @@ class TransfuserConfig:
     #     milestones=[90],
     #     gamma=0.1,
     # )
+    # Improved Mean Flow 配置
+    use_imf: bool = True  # 开关
+    imf_boundary_condition: bool = True  # 使用 u(z, t, t) 作为 v 的近似
 
     @property
     def bev_semantic_frame(self) -> Tuple[int, int]:

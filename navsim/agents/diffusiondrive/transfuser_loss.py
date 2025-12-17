@@ -22,6 +22,7 @@ def transfuser_loss(
     if "trajectory_loss" in predictions:
         trajectory_loss = predictions["trajectory_loss"]
     else:
+        
         trajectory_loss = F.l1_loss(predictions["trajectory"], targets["trajectory"])
     agent_class_loss, agent_box_loss = _agent_loss(targets, predictions, config)
     bev_semantic_loss = F.cross_entropy(
@@ -31,9 +32,11 @@ def transfuser_loss(
         diffusion_loss = predictions['diffusion_loss']
     else:
         diffusion_loss = 0
+    diff_weight = getattr(config, 'diff_loss_weight', 0.0)#新增
     loss = (
         config.trajectory_weight * trajectory_loss
-        + config.diff_loss_weight * diffusion_loss
+        #+ config.diff_loss_weight * diffusion_loss
+        + diff_weight * diffusion_loss
         + config.agent_class_weight * agent_class_loss
         + config.agent_box_weight * agent_box_loss
         + config.bev_semantic_weight * bev_semantic_loss
@@ -41,7 +44,7 @@ def transfuser_loss(
     loss_dict = {
         'loss': loss,
         'trajectory_loss': config.trajectory_weight*trajectory_loss,
-        'diffusion_loss': config.diff_loss_weight*diffusion_loss,
+        'diffusion_loss': diff_weight * diffusion_loss,
         'agent_class_loss': config.agent_class_weight*agent_class_loss,
         'agent_box_loss': config.agent_box_weight*agent_box_loss,
         'bev_semantic_loss': config.bev_semantic_weight*bev_semantic_loss
@@ -49,6 +52,8 @@ def transfuser_loss(
     if "trajectory_loss_dict" in predictions:
         trajectory_loss_dict = predictions["trajectory_loss_dict"]
         loss_dict.update(trajectory_loss_dict)
+    if "imf_loss" in predictions:
+        loss_dict["imf_loss"] = predictions["imf_loss"]
     # import ipdb; ipdb.set_trace()
     return loss_dict
 
